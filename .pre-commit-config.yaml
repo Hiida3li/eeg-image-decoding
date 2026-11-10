@@ -1,0 +1,48 @@
+# Git hooks that run the tools installed from requirements/dev.lock in the
+# active conda environment, so each tool version is pinned in one place.
+# `language: unsupported` (the pre-commit 4.4+ name for `system`) runs the
+# command found on PATH and installs nothing. Hook settings mirror ruff's own
+# hook definitions in astral-sh/ruff-pre-commit.
+minimum_pre_commit_version: "4.4.0"
+
+repos:
+  - repo: local
+    hooks:
+      # Without the env, PATH may hold other versions of these tools (or none),
+      # so stop early with a clear message instead of running the wrong ones.
+      - id: conda-env
+        name: eegdec conda env is active
+        entry: >-
+          sh -c '[ "${CONDA_PREFIX##*/}" = eegdec ] || {
+          echo "error: activate the conda env first: conda activate eegdec"; exit 1; }'
+        language: unsupported
+        pass_filenames: false
+        always_run: true
+        fail_fast: true
+      # Lint before format: fixes from `ruff check --fix` can need reformatting.
+      - id: ruff-check
+        name: ruff check
+        entry: ruff check --force-exclude --fix
+        language: unsupported
+        types_or: [python, pyi, jupyter]
+        require_serial: true
+      - id: ruff-format
+        name: ruff format
+        entry: ruff format --force-exclude
+        language: unsupported
+        types_or: [python, pyi, jupyter, markdown]
+        require_serial: true
+      # mypy and pytest check the whole project as configured in pyproject.toml,
+      # not only the files in the commit.
+      - id: mypy
+        name: mypy
+        entry: mypy
+        language: unsupported
+        pass_filenames: false
+        always_run: true
+      - id: pytest
+        name: pytest
+        entry: pytest -q
+        language: unsupported
+        pass_filenames: false
+        always_run: true

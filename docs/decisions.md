@@ -1,0 +1,87 @@
+# Decisions
+
+Design choices for this project: what was decided, the alternatives that were
+considered, and why. Newest entries go at the bottom.
+
+## Python 3.12
+
+- **Decision:** Python 3.12.16 everywhere (local and remote runs).
+- **Alternatives:** 3.11; 3.13.
+- **Reason:** numpy 2.5 and scipy 1.18 require Python 3.12 or newer, and 3.12 is
+  the oldest version they support, which keeps the widest compatibility with
+  published research code.
+
+## Environment: conda for the interpreter, uv for packages
+
+- **Decision:** conda (conda-forge only) supplies Python, pip and uv. uv installs
+  every other package from `requirements/dev.lock`, compiled with
+  `uv pip compile pyproject.toml --extra dev --universal`. Packages are
+  installed with `uv pip install`, never `uv pip sync`, which would remove the
+  pip and uv that conda installed.
+- **Alternatives:** conda for all packages; uv project mode with its own `.venv`.
+- **Reason:** one installer and one place for version pins. Direct dependencies
+  are pinned in `pyproject.toml`; every sub-dependency is pinned in the lock
+  file, and the universal resolution covers macOS and Linux.
+
+## Package layout
+
+- **Decision:** `src/` layout, hatchling build backend, editable install.
+- **Alternatives:** flat layout; setuptools.
+- **Reason:** with a `src/` layout, tests import the installed package rather
+  than files that happen to sit next to them. `tests/test_package.py` fails if
+  the install is stale or not editable.
+
+## Pre-commit hooks run the pinned tools
+
+- **Decision:** pre-commit uses local hooks (`language: unsupported`) that run
+  the ruff, mypy and pytest installed from the lock file. mypy and pytest
+  always check the whole project, not only the files in a commit. A first hook
+  stops the commit unless the `eegdec` conda env is active, so tools found
+  elsewhere on PATH never run.
+- **Alternatives:** the hook repositories' own environments
+  (`astral-sh/ruff-pre-commit`, `mirrors-mypy`).
+- **Reason:** those environments pin tool versions a second time, which can
+  drift from the lock file. Local hooks keep a single source of versions.
+
+## Data, caches and runs stay outside the repository
+
+- **Decision:** data in `~/research_data/eeg_image_decoding` (caches in its
+  `cache/` subfolder); runs in `~/research_runs/eeg_image_decoding`.
+- **Alternatives:** a git-ignored `data/` folder inside the repository.
+- **Reason:** EEG data, THINGS images, embeddings and checkpoints are large and
+  the THINGS images may not be redistributed. `.gitignore` and
+  `tests/test_repo_hygiene.py` block data files, JPEG images, archives, files
+  over 5 MiB and secrets; figures are committed as PNG, SVG or PDF.
+
+## Git workflow
+
+- **Decision:** branch names are `<type>/<topic>` with Conventional Commits
+  types (for example `feat/things-eeg2-loader`). Pull requests are squash-merged,
+  with the pull request title as the Conventional Commits line; branches are
+  deleted after merging. GitHub allows only squash merges.
+- **Alternatives:** merge commits; rebase merges.
+- **Reason:** one readable, conventional commit per change on `main`.
+
+## Repository wording
+
+- **Decision:** the repository describes the research, not the order in which it
+  was built. Comments explain why code is as it is; milestones are named by
+  content (for example "NICE reproduction").
+- **Alternatives:** numbered milestones in code and history.
+- **Reason:** the repository should read like a research project.
+
+## License
+
+- **Decision:** no license while the repository is private. The MIT license is
+  added as the last change before the repository is made public.
+- **Alternatives:** add the license now.
+- **Reason:** the license matters only once others can see the code.
+
+## NICE reproduction target
+
+- **Decision:** the reproduction target for the NICE baseline is its base
+  TSConv model: 13.8% top-1 and 39.5% top-5, 200-way, averaged over 10 subjects
+  within subject (Song et al., ICLR 2024, Table 2).
+- **Alternatives:** 15.6% / 42.8%, the figure often quoted for NICE.
+- **Reason:** 15.6% / 42.8% is NICE-GA, the graph-attention variant, not the
+  TSConv encoder we reimplement.
