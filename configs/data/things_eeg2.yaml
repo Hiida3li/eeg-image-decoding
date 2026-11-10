@@ -1,0 +1,10 @@
+# THINGS-EEG2 as released preprocessed on OSF (osf.io/anp5v), produced by
+# gifale95/eeg_encoding 02_eeg_preprocessing: occipital and parietal channels,
+# epochs from -200 to 800 ms around image onset, downsampled to 100 Hz.
+subjects: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+# Order as stored in the released files (the recording order), which differs
+# from the order listed in the dataset paper.
+channels: [Pz, P3, P7, O1, Oz, O2, P4, P8, P1, P5, PO7, PO3, POz, PO4, PO8, P6, P2]
+sfreq_hz: 100
+tmin_s: -0.2
+tmax_s: 0.8
