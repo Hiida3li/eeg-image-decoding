@@ -1,6 +1,6 @@
 # Local development environment (macOS, Apple silicon).
 # Conda supplies only Python, pip and uv. uv installs every other Python
-# package, from exact versions pinned in pyproject.toml (added in Step 1).
+# package from the pinned lock file requirements/dev.lock.
 name: eegdec
 channels:
   - conda-forge

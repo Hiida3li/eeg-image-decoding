@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "eegdec"
+version = "0.0.1"
+description = "Decode what a person saw from EEG by aligning EEG with frozen image embeddings."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+# Direct pins only. Every sub-dependency is pinned in requirements/dev.lock:
+#   uv pip compile pyproject.toml --extra dev --universal -o requirements/dev.lock
+[project.optional-dependencies]
+dev = [
+    "mypy==2.4.1",
+    "pytest==9.2.0",
+    "ruff==0.17.4",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/eegdec"]
+
+[tool.ruff]
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # import sorting
+    "B",   # bugbear: likely bugs
+    "UP",  # modern Python syntax
+    "N",   # naming
+    "SIM", # simplifications
+    "PTH", # pathlib instead of os.path
+    "PT",  # pytest style
+    "RUF", # ruff-specific
+    "D",   # docstrings
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D103"]  # test names say what they check
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+files = ["src", "tests"]
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
+xfail_strict = true
+filterwarnings = ["error"]
