@@ -1,0 +1,41 @@
+# Python build and cache files
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+
+# Tool caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+
+# Secrets: use environment variables or Modal secrets instead
+.env
+.env.*
+
+# Data, caches and runs live outside the repository (set in config).
+# These lines are a second line of defense if one is created here by mistake.
+# The leading slash matches only the repo root, so src/eegdec/data/ stays tracked.
+/data/
+/cache/
+/runs/
+*.npy
+*.npz
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.h5
+*.zip
+
+# Notebook checkpoints
+.ipynb_checkpoints/
