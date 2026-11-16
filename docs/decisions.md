@@ -104,7 +104,9 @@ considered, and why. Newest entries go at the bottom.
 - **Reason:** the official preprocessing (`gifale95/eeg_encoding`) selects the
   channels with a regular expression, which keeps the recording order. ATM's
   loader documents this stored order
-  (`ncclab-sustech/EEG_Image_decode`, `Retrieval/eegdatasets_joint_subjects.py`).
+  (`ncclab-sustech/EEG_Image_decode`, `Retrieval/eegdatasets_joint_subjects.py`),
+  and inspecting the files of participant 1 confirmed it. The loader rejects
+  any file whose channel names or order differ from the config.
 
 ## Dataset checksum manifest
 
