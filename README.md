@@ -20,3 +20,9 @@ conda activate eegdec
 uv pip install -r requirements/dev.lock
 uv pip install -e . --no-deps
 ```
+
+## Data
+
+The repository contains no data. [`docs/data.md`](docs/data.md) lists the files,
+their sources and terms of use, and how to download them.
+`eegdec data verify` checks them against `datasets.lock.yaml`.
