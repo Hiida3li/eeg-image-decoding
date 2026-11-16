@@ -85,3 +85,42 @@ considered, and why. Newest entries go at the bottom.
 - **Alternatives:** 15.6% / 42.8%, the figure often quoted for NICE.
 - **Reason:** 15.6% / 42.8% is NICE-GA, the graph-attention variant, not the
   TSConv encoder we reimplement.
+
+## Paths come from environment variables
+
+- **Decision:** the data, cache and runs folders come from `EEGDEC_DATA_ROOT`,
+  `EEGDEC_CACHE_ROOT` (default: `cache/` inside the data root) and
+  `EEGDEC_RUNS_ROOT`. YAML configs hold no paths.
+- **Alternatives:** paths inside the YAML configs; a git-ignored local config.
+- **Reason:** the same configs run unchanged on every machine; only the
+  environment differs.
+
+## Channel order of the official preprocessed files
+
+- **Decision:** `configs/data/things_eeg2.yaml` lists the 17 channels in the
+  order stored in the files: Pz, P3, P7, O1, Oz, O2, P4, P8, P1, P5, PO7, PO3,
+  POz, PO4, PO8, P6, P2.
+- **Alternatives:** the order given in the dataset paper (O1, Oz, O2, PO7, …).
+- **Reason:** the official preprocessing (`gifale95/eeg_encoding`) selects the
+  channels with a regular expression, which keeps the recording order. ATM's
+  loader documents this stored order
+  (`ncclab-sustech/EEG_Image_decode`, `Retrieval/eegdatasets_joint_subjects.py`).
+
+## Dataset checksum manifest
+
+- **Decision:** `datasets.lock.yaml` records the path, size and SHA-256 of every
+  file under the data root, except hidden files and the cache.
+  `eegdec data manifest` writes it; `eegdec data verify` checks it. Pickled
+  files are opened only after verification.
+- **Alternatives:** checksums of the downloaded archives; no record.
+- **Reason:** browsers may unpack archives on download (Safari does by default),
+  so the unpacked files are what the code reads and what must be checked.
+
+## THINGS images are never redistributed
+
+- **Decision:** THINGS images stay outside the repository, and `docs/data.md`
+  states their license.
+- **Alternatives:** none; the license decides.
+- **Reason:** the THINGS license allows research use under fair use; reproducing
+  or distributing the images, or modified versions, requires the owners'
+  consent.
