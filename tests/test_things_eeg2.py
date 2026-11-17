@@ -19,7 +19,12 @@ from eegdec.data.things_eeg2 import (
 )
 
 CONFIG = ThingsEEG2Config(
-    subjects=(1, 8), channels=("O1", "Oz", "O2"), sfreq_hz=100, tmin_s=-0.2, tmax_s=0.8
+    subjects=(1, 8),
+    channels=("O1", "Oz", "O2"),
+    sfreq_hz=100,
+    tmin_ms=-200,
+    tmax_ms=800,
+    soa_ms=200,
 )
 # Tiny stand-ins for the released sizes (16,540 x 4 and 200 x 80).
 SMALL_SIZES: dict[Partition, tuple[int, int]] = {"training": (6, 4), "test": (2, 80)}

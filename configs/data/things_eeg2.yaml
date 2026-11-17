@@ -6,5 +6,11 @@ subjects: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 # from the order listed in the dataset paper.
 channels: [Pz, P3, P7, O1, Oz, O2, P4, P8, P1, P5, PO7, PO3, POz, PO4, PO8, P6, P2]
 sfreq_hz: 100
-tmin_s: -0.2
-tmax_s: 0.8
+# Whole milliseconds from image onset. The window is half-open, so its last
+# sample is at 790 ms.
+tmin_ms: -200
+tmax_ms: 800
+# Images came in rapid sequences of 20, each shown for 100 ms and followed by
+# 100 ms of blank screen: one onset every 200 ms (Gifford et al., 2022,
+# NeuroImage 264:119754).
+soa_ms: 200

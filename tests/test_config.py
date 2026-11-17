@@ -13,8 +13,9 @@ VALID_SETTINGS = """\
 subjects: [1, 8]
 channels: [O1, Oz, O2]
 sfreq_hz: 100
-tmin_s: -0.2
-tmax_s: 0.8
+tmin_ms: -200
+tmax_ms: 800
+soa_ms: 200
 """
 
 
@@ -35,6 +36,38 @@ def test_things_eeg2_config_matches_the_released_files() -> None:
     assert config.subjects == tuple(range(1, 11))
     assert len(config.channels) == 17
     assert config.n_times == 100
+    assert config.first_sample == -20
+
+
+def test_onsets_of_the_released_window() -> None:
+    config = load_config(THINGS_EEG2_YAML, ThingsEEG2Config)
+    # The window is [-200, 800) ms. Its first sample, -200 ms, is the previous
+    # image's onset; 800 ms is one sample past the last (790 ms), so no onset.
+    assert config.stimulus_onsets_ms() == (-200, 0, 200, 400, 600)
+
+
+@pytest.mark.parametrize(
+    ("tmin_ms", "tmax_ms", "onsets"),
+    [
+        (-200, 800, (-200, 0, 200, 400, 600)),
+        (-190, 810, (0, 200, 400, 600, 800)),  # 800 ms is now a sample
+        (-200, 600, (-200, 0, 200, 400)),  # an onset at tmax_ms is left out
+        (-100, 100, (0,)),
+        (100, 500, (200, 400)),  # a window that starts after onset
+    ],
+)
+def test_onsets_keep_tmin_and_drop_tmax(
+    tmin_ms: int, tmax_ms: int, onsets: tuple[int, ...]
+) -> None:
+    config = ThingsEEG2Config(
+        subjects=(1,),
+        channels=("Oz",),
+        sfreq_hz=100,
+        tmin_ms=tmin_ms,
+        tmax_ms=tmax_ms,
+        soa_ms=200,
+    )
+    assert config.stimulus_onsets_ms() == onsets
 
 
 def test_valid_settings_load(tmp_path: Path) -> None:
@@ -46,7 +79,8 @@ def test_valid_settings_load(tmp_path: Path) -> None:
 def test_all_problems_are_reported_together(tmp_path: Path) -> None:
     path = write_yaml(
         tmp_path,
-        "subjects: [0, 2]\nchannels: [Oz]\nsfreq: 100\ntmin_s: -0.2\ntmax_s: 0.8\n",
+        "subjects: [0, 2]\nchannels: [Oz]\nsfreq: 100\n"
+        "tmin_ms: -200\ntmax_ms: 800\nsoa_ms: 200\n",
     )
     problems = problems_for(path)
     assert len(problems) == 3
@@ -66,8 +100,13 @@ def test_all_problems_are_reported_together(tmp_path: Path) -> None:
         ("subjects: []", "subjects: Tuple should have at least 1 item"),
         ("channels: [O1, O1]", "channels: duplicate entries: O1"),
         ("sfreq_hz: 0", "sfreq_hz: Input should be greater than 0"),
-        ("tmax_s: -0.2", "tmax_s must be greater than tmin_s"),
-        ("tmax_s: 0.805", "(tmax_s - tmin_s) * sfreq_hz must be a whole number"),
+        ("sfreq_hz: 100.5", "sfreq_hz: Input should be a valid integer"),
+        ("tmin_ms: -0.2", "tmin_ms: Input should be a valid integer"),
+        ("tmax_ms: -200", "tmax_ms must be greater than tmin_ms"),
+        ("tmin_ms: -205", "tmin_ms must fall on samples at 100 Hz"),
+        ("tmax_ms: 805", "tmax_ms must fall on samples at 100 Hz"),
+        ("soa_ms: 0", "soa_ms: Input should be greater than 0"),
+        ("soa_ms: 205", "soa_ms must fall on samples at 100 Hz"),
     ],
 )
 def test_invalid_values_are_rejected(

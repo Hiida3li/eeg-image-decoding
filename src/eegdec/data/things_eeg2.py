@@ -163,7 +163,10 @@ def _check_eeg(
         )
 
     times = np.asarray(record["times"], dtype=np.float64)
-    expected = config.tmin_s + np.arange(config.n_times) / config.sfreq_hz
+    # Sample indices are whole numbers, so the expected axis is exact up to the
+    # one division that turns it into seconds, the unit of the files.
+    first = config.first_sample
+    expected = np.arange(first, first + config.n_times) / config.sfreq_hz
     if times.shape != expected.shape or not np.allclose(times, expected, atol=1e-6):
         problems.append(
             f"{where}: time axis {_describe(times)} differs from the "
