@@ -126,3 +126,22 @@ considered, and why. Newest entries go at the bottom.
 - **Reason:** the THINGS license allows research use under fair use; reproducing
   or distributing the images, or modified versions, requires the owners'
   consent.
+
+## Image onsets in the exploration figures
+
+- **Decision:** the data config holds the epoch window in whole milliseconds,
+  [−200, 800), and the interval between image onsets, `soa_ms: 200`. The
+  figures over time mark every image onset that is a sample of the window:
+  −200, 0, 200, 400 and 600 ms. The trial's own image (0 ms) is a solid dark
+  line; the other images are dashed gray lines, named on a top axis by their
+  place in the sequence (image −1 to image +3). 800 ms gets no mark: the window
+  is half-open, and its last sample is at 790 ms.
+- **Alternatives:** a hard-coded list of onsets; the window and interval in
+  seconds as floats; no marks.
+- **Reason:** THINGS-EEG2 showed images in rapid sequences of 20, each image for
+  100 ms followed by 100 ms of blank screen (Gifford et al., 2022). Every epoch
+  therefore also holds the responses to the neighboring images, and the mean
+  response repeats every 200 ms. Whole milliseconds keep the onset arithmetic
+  exact. Each sequence began and ended with 750 ms of blank screen, so the
+  first image of a sequence has no predecessor and the last ones lack some
+  successors: the marks for the other images hold for most trials, not all.

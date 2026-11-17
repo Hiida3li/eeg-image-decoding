@@ -9,6 +9,7 @@ the EEG.
 """
 
 import json
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ N_AVERAGED = (1, 2, 5, 10, 20, 40)
 SERIES_COLORS = ("#2a78d6", "#eb6834", "#1baf7a")
 TEXT_PRIMARY = "#0b0b0b"
 TEXT_SECONDARY = "#52514e"
+MUTED = "#898781"
 GRID_COLOR = "#e4e3df"
 # Scalp positions from the template head; channel names follow the 10-05 system.
 MONTAGE = "colin27_1005"
@@ -49,6 +51,8 @@ class ExplorationSummary:
     n_images: int
     channels: list[str]
     times_s: list[float]
+    soa_ms: int  # interval between image onsets
+    onsets_ms: list[int]  # image onsets in the window; 0 is this trial's image
     evoked_mean: list[list[float]]  # channels x times
     evoked_sem: list[list[float]]  # standard error across images
     peak_channel: str
@@ -64,6 +68,8 @@ def summarize(
     subject: int,
     partition: str,
     seed: int,
+    onsets_ms: Sequence[int],
+    soa_ms: int,
     n_splits: int = 10,
     n_averaged: tuple[int, ...] = N_AVERAGED,
 ) -> ExplorationSummary:
@@ -90,6 +96,8 @@ def summarize(
         n_images=split.eeg.shape[0],
         channels=list(split.channels),
         times_s=split.times_s.tolist(),
+        soa_ms=soa_ms,
+        onsets_ms=list(onsets_ms),
         evoked_mean=evoked.mean.tolist(),
         evoked_sem=evoked.sem.tolist(),
         peak_channel=PEAK_CHANNEL,
@@ -137,20 +145,20 @@ def plot_evoked_response(summary: ExplorationSummary) -> Figure:
         ax.plot(times_ms, mean, color=color, linewidth=2, label=name)
         ends.append(float(mean[-1]))
     _label_line_ends(ax, float(times_ms[-1]), ends, list(OCCIPITAL))
-    ax.axvline(0, color=TEXT_SECONDARY, linewidth=1, linestyle="--")
+    _mark_onsets(ax, summary)
     peak_ms = 1000 * summary.peak_latency_s
-    ax.axvline(peak_ms, color=TEXT_SECONDARY, linewidth=1, linestyle=":")
-    ax.annotate(
-        f"{summary.peak_channel} peak {peak_ms:.0f} ms",
-        (peak_ms, 1.0),
-        xycoords=("data", "axes fraction"),
-        xytext=(4, -4),
-        textcoords="offset points",
-        va="top",
+    ax.axvline(
+        peak_ms,
         color=TEXT_SECONDARY,
-        fontsize=9,
+        linewidth=1,
+        linestyle=":",
+        label=f"{summary.peak_channel} peak, {peak_ms:.0f} ms",
     )
-    ax.legend(frameon=False, labelcolor=TEXT_SECONDARY, loc="upper right")
+    # Below the plot: inside it, the response repeats every 200 ms and leaves
+    # no empty corner for a legend or label.
+    figure.legend(
+        loc="outside lower center", ncol=4, frameon=False, labelcolor=TEXT_SECONDARY
+    )
     _style(
         ax,
         title=_title(
@@ -246,7 +254,7 @@ def plot_reliability_over_time(summary: ExplorationSummary) -> Figure:
         times_ms, summary.reliability_over_time, color=SERIES_COLORS[0], linewidth=2
     )
     ax.axhline(0, color=TEXT_SECONDARY, linewidth=1)
-    ax.axvline(0, color=TEXT_SECONDARY, linewidth=1, linestyle="--")
+    _mark_onsets(ax, summary)
     k_max = max(summary.n_averaged)
     _style(
         ax,
@@ -273,6 +281,30 @@ def _style(ax: Axes, *, title: str, xlabel: str, ylabel: str) -> None:
         ax.spines[side].set_visible(False)
     for side in ("left", "bottom"):
         ax.spines[side].set_color(TEXT_SECONDARY)
+
+
+def _mark_onsets(ax: Axes, summary: ExplorationSummary) -> None:
+    """Mark image onsets: this trial's image solid, the other images dashed.
+
+    A top axis names each onset by its place in the sequence relative to this
+    image. Sequences held 20 images between blank screens, so the first image
+    of a sequence has no predecessor and the last ones lack some successors:
+    the marks of the other images hold for most trials, not all.
+    """
+    labels = []
+    for onset in summary.onsets_ms:
+        position = onset // summary.soa_ms
+        if position == 0:
+            ax.axvline(onset, color=TEXT_PRIMARY, linewidth=1.2)
+            labels.append("this image")
+        else:
+            ax.axvline(onset, color=MUTED, linewidth=1, linestyle="--")
+            labels.append(f"image {position:+d}".replace("-", "\u2212"))
+    top = ax.secondary_xaxis("top")
+    top.set_xticks(summary.onsets_ms, labels)
+    top.tick_params(colors=TEXT_SECONDARY, labelsize=8, length=0)
+    for spine in top.spines.values():
+        spine.set_visible(False)
 
 
 def _label_line_ends(ax: Axes, x: float, ys: list[float], labels: list[str]) -> None:
