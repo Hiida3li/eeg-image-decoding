@@ -1,15 +1,21 @@
 """Tests for the exploration summary, figures and `eegdec explore` command."""
 
 import json
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
 import pytest
+from matplotlib.figure import Figure
 
 from eegdec import cli
 from eegdec.analysis.exploration import (
+    MUTED,
+    TEXT_PRIMARY,
     ExplorationSummary,
+    plot_evoked_response,
+    plot_reliability_over_time,
     save_exploration,
     spread_apart,
     summarize,
@@ -22,6 +28,7 @@ CHANNELS = (
     "P5", "PO7", "PO3", "POz", "PO4", "PO8", "P6", "P2",
 )  # fmt: skip
 TIMES = -0.2 + np.arange(100) / 100
+ONSETS_MS = (-200, 0, 200, 400, 600)
 FIGURES = (
     "evoked_response.png",
     "scalp_maps.png",
@@ -58,7 +65,15 @@ def split() -> EEGSplit:
 
 @pytest.fixture(scope="module")
 def summary(split: EEGSplit) -> ExplorationSummary:
-    return summarize(split, subject=8, partition="test", seed=0, n_splits=4)
+    return summarize(
+        split,
+        subject=8,
+        partition="test",
+        seed=0,
+        onsets_ms=ONSETS_MS,
+        soa_ms=200,
+        n_splits=4,
+    )
 
 
 def test_summary_finds_the_evoked_peak(summary: ExplorationSummary) -> None:
@@ -104,6 +119,47 @@ def test_figures_and_summary_are_written(
     assert saved == asdict(summary)
 
 
+@pytest.mark.parametrize("plot", [plot_evoked_response, plot_reliability_over_time])
+def test_onsets_are_marked_with_this_image_apart(
+    summary: ExplorationSummary, plot: Callable[[ExplorationSummary], Figure]
+) -> None:
+    ax = plot(summary).axes[0]
+    # Vertical lines, without the dotted peak marker.
+    marks: dict[float, tuple[object, object]] = {}
+    for line in ax.get_lines():
+        xs = np.asarray(line.get_xdata(), dtype=np.float64)
+        if np.ptp(xs) == 0 and line.get_linestyle() != ":":
+            marks[float(xs[0])] = (line.get_linestyle(), line.get_color())
+    neighbor = ("--", MUTED)
+    assert marks == {
+        -200: neighbor,
+        0: ("-", TEXT_PRIMARY),
+        200: neighbor,
+        400: neighbor,
+        600: neighbor,
+    }
+    (top,) = ax.child_axes
+    assert [label.get_text() for label in top.get_xticklabels()] == [
+        "image \u22121",
+        "this image",
+        "image +1",
+        "image +2",
+        "image +3",
+    ]
+
+
+def test_evoked_legend_names_the_channels_and_the_peak(
+    summary: ExplorationSummary,
+) -> None:
+    (legend,) = plot_evoked_response(summary).legends
+    assert [text.get_text() for text in legend.get_texts()] == [
+        "O1",
+        "Oz",
+        "O2",
+        "Oz peak, 100 ms",
+    ]
+
+
 def test_spread_apart_keeps_order_and_minimum_gap() -> None:
     placed = spread_apart(np.array([0.30, 0.0, 0.31, 0.32]), min_gap=0.1)
     assert list(np.argsort(placed)) == [1, 0, 2, 3]
@@ -137,6 +193,8 @@ def test_explore_command_writes_into_the_runs_root(
     assert status == 0
     out_dir = tmp_path / "runs" / "exploration" / "sub-08"
     assert {p.name for p in out_dir.iterdir()} == {"summary.json", *FIGURES}
+    saved = json.loads((out_dir / "summary.json").read_text())
+    assert (saved["soa_ms"], saved["onsets_ms"]) == (200, [-200, 0, 200, 400, 600])
     output = capsys.readouterr().out
     assert output.startswith("sub-08: Oz peak at 100 ms; reliability k=1: ")
     assert output.endswith(f"wrote 5 files to {out_dir}\n")

@@ -122,7 +122,14 @@ def _explore(args: argparse.Namespace) -> int:
         data_root=_data_root(paths),
         manifest=manifest,
     )
-    summary = summarize(split, subject=args.subject, partition="test", seed=args.seed)
+    summary = summarize(
+        split,
+        subject=args.subject,
+        partition="test",
+        seed=args.seed,
+        onsets_ms=config.stimulus_onsets_ms(),
+        soa_ms=config.soa_ms,
+    )
     out_dir = paths.runs_root / "exploration" / f"sub-{args.subject:02d}"
     written = save_exploration(summary, out_dir)
     curve = "  ".join(
