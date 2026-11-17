@@ -10,15 +10,17 @@ import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from eegdec.config import ConfigError, PathsConfig, load_config
+from eegdec.config import ConfigError, PathsConfig, ThingsEEG2Config, load_config
 from eegdec.data.manifest import (
     Manifest,
     build_manifest,
     verify_files,
     write_manifest,
 )
+from eegdec.data.things_eeg2 import load_things_eeg2
 
 DEFAULT_MANIFEST = Path("datasets.lock.yaml")
+DEFAULT_DATA_CONFIG = Path("configs/data/things_eeg2.yaml")
 
 Handler = Callable[[argparse.Namespace], int]
 
@@ -44,14 +46,32 @@ def _parser() -> argparse.ArgumentParser:
         ("verify", _data_verify, "check the data files against the manifest"),
     ]:
         command = data_commands.add_parser(name, help=help_text)
-        command.add_argument(
-            "--manifest",
-            type=Path,
-            default=DEFAULT_MANIFEST,
-            help=f"manifest file (default: {DEFAULT_MANIFEST})",
-        )
+        _add_manifest_option(command)
         command.set_defaults(handler=handler)
+
+    explore = commands.add_parser(
+        "explore", help="evoked response and reliability figures for one subject"
+    )
+    explore.add_argument("--subject", type=int, required=True)
+    explore.add_argument("--seed", type=int, default=0, help="seed for split halves")
+    explore.add_argument(
+        "--data-config",
+        type=Path,
+        default=DEFAULT_DATA_CONFIG,
+        help=f"data config (default: {DEFAULT_DATA_CONFIG})",
+    )
+    _add_manifest_option(explore)
+    explore.set_defaults(handler=_explore)
     return parser
+
+
+def _add_manifest_option(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
+        "--manifest",
+        type=Path,
+        default=DEFAULT_MANIFEST,
+        help=f"manifest file (default: {DEFAULT_MANIFEST})",
+    )
 
 
 def _data_root(paths: PathsConfig) -> Path:
@@ -85,6 +105,35 @@ def _data_verify(args: argparse.Namespace) -> int:
         print("\n".join(problems), file=sys.stderr)
         return 1
     print(f"ok: {_summary(manifest)} match {args.manifest}")
+    return 0
+
+
+def _explore(args: argparse.Namespace) -> int:
+    # Imported here so the data commands start without loading MNE and matplotlib.
+    from eegdec.analysis.exploration import save_exploration, summarize
+
+    paths = PathsConfig.from_env()
+    config = load_config(args.data_config, ThingsEEG2Config)
+    manifest = load_config(args.manifest, Manifest)
+    split = load_things_eeg2(
+        subject=args.subject,
+        partition="test",
+        config=config,
+        data_root=_data_root(paths),
+        manifest=manifest,
+    )
+    summary = summarize(split, subject=args.subject, partition="test", seed=args.seed)
+    out_dir = paths.runs_root / "exploration" / f"sub-{args.subject:02d}"
+    written = save_exploration(summary, out_dir)
+    curve = "  ".join(
+        f"k={k}: {r:.3f}"
+        for k, r in zip(summary.n_averaged, summary.reliability, strict=True)
+    )
+    print(
+        f"sub-{args.subject:02d}: {summary.peak_channel} peak at "
+        f"{1000 * summary.peak_latency_s:.0f} ms; reliability {curve}"
+    )
+    print(f"wrote {len(written)} files to {out_dir}")
     return 0
 
 
