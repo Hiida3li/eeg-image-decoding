@@ -7,7 +7,6 @@ between machines, so they come from environment variables rather than from the
 YAML files, which then stay identical on every machine.
 """
 
-import math
 import os
 from collections.abc import Mapping
 from pathlib import Path
@@ -91,16 +90,20 @@ class PathsConfig(FrozenConfig):
 class ThingsEEG2Config(FrozenConfig):
     """Which THINGS-EEG2 subjects to load and the layout their files must have.
 
-    The time window is [tmin_s, tmax_s) in seconds relative to image onset.
+    Times are whole milliseconds from the onset of the trial's image, so window
+    and onset arithmetic is exact. The window [tmin_ms, tmax_ms) is half-open:
+    it starts at tmin_ms and its last sample lies one sample before tmax_ms.
+    Images followed each other every `soa_ms` (stimulus onset asynchrony).
     """
 
     subjects: tuple[Annotated[int, Field(ge=1, le=THINGS_EEG2_SUBJECTS)], ...] = Field(
         min_length=1
     )
     channels: tuple[str, ...] = Field(min_length=1)
-    sfreq_hz: float = Field(gt=0)
-    tmin_s: float
-    tmax_s: float
+    sfreq_hz: int = Field(gt=0)
+    tmin_ms: int
+    tmax_ms: int
+    soa_ms: int = Field(gt=0)
 
     @field_validator("subjects", "channels")
     @classmethod
@@ -111,21 +114,44 @@ class ThingsEEG2Config(FrozenConfig):
         return values
 
     @model_validator(mode="after")
-    def _window_must_hold_whole_samples(self) -> Self:
-        if self.tmax_s <= self.tmin_s:
-            raise ValueError("tmax_s must be greater than tmin_s")
-        samples = (self.tmax_s - self.tmin_s) * self.sfreq_hz
-        if not math.isclose(samples, round(samples), abs_tol=1e-6):
+    def _times_must_fall_on_samples(self) -> Self:
+        if self.tmax_ms <= self.tmin_ms:
+            raise ValueError("tmax_ms must be greater than tmin_ms")
+        # A time falls on a sample when time_ms * sfreq_hz / 1000 is whole. With
+        # the window edges and the onset interval on samples, every image onset
+        # inside the window is a sample too.
+        off_grid = [
+            name
+            for name in ("tmin_ms", "tmax_ms", "soa_ms")
+            if getattr(self, name) * self.sfreq_hz % 1000
+        ]
+        if off_grid:
             raise ValueError(
-                f"the window holds {samples:g} samples at sfreq_hz; "
-                "(tmax_s - tmin_s) * sfreq_hz must be a whole number"
+                f"{', '.join(off_grid)} must fall on samples at {self.sfreq_hz} Hz: "
+                "milliseconds * sfreq_hz must be a multiple of 1000"
             )
         return self
 
     @property
+    def first_sample(self) -> int:
+        """Index of the window's first sample, counted from image onset."""
+        return self.tmin_ms * self.sfreq_hz // 1000
+
+    @property
     def n_times(self) -> int:
         """Number of time points per trial."""
-        return round((self.tmax_s - self.tmin_s) * self.sfreq_hz)
+        return (self.tmax_ms - self.tmin_ms) * self.sfreq_hz // 1000
+
+    def stimulus_onsets_ms(self) -> tuple[int, ...]:
+        """Image onsets that are samples of the window, in milliseconds.
+
+        The trial's own image starts at 0; the images shown before and after it
+        start at whole multiples of `soa_ms`. Like the window, `range` stops
+        before tmax_ms, so an onset at the window's open end is left out: it
+        would lie one sample past the last.
+        """
+        first = self.tmin_ms + (-self.tmin_ms) % self.soa_ms
+        return tuple(range(first, self.tmax_ms, self.soa_ms))
 
 
 def load_config[M: BaseModel](path: Path, schema: type[M]) -> M:
