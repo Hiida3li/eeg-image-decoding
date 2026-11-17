@@ -9,6 +9,8 @@ description = "Decode what a person saw from EEG by aligning EEG with frozen ima
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "matplotlib==3.11.2",
+    "mne==1.13.2",
     "numpy==2.5.5",
     "pydantic==2.14.3",
     "pyyaml==6.0.3",
@@ -63,6 +65,11 @@ strict = true
 warn_unreachable = true
 files = ["src", "tests"]
 mypy_path = "src"
+
+# MNE ships no type information.
+[[tool.mypy.overrides]]
+module = ["mne", "mne.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 minversion = "9.0"
