@@ -157,3 +157,16 @@ considered, and why. Newest entries go at the bottom.
   high there.
 - **Reason:** the test partition scores every model. A setting chosen from
   test-set statistics fits the data it is judged on and overstates accuracy.
+
+## Splits come from hashes of the item ids
+
+- **Decision:** a split ranks items by the SHA-256 of "<seed>:<id>" and takes
+  those with the smallest keys (`eegdec.data.splits`). Classification within
+  the training partition uses 50 training concepts and holds out 2 of each
+  concept's 10 images for validation, leaving 8 for fitting.
+- **Alternatives:** a seeded permutation of all items; a fixed list of concepts.
+- **Reason:** an item's key depends only on the seed and its own id, so adding
+  an item displaces at most one chosen item and no global random state is
+  involved. Validation images come from the training partition, so settings
+  are never tuned on the test images. The concept count follows the project
+  guide's suggestion of about 50 concepts.
