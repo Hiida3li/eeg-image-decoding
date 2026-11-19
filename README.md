@@ -5,8 +5,9 @@ signals into the CLIP image-embedding space, which enables category
 classification, 200-way zero-shot image retrieval on THINGS-EEG2, and image
 reconstruction.
 
-**Status:** in development: project setup and THINGS-EEG2 data exploration.
-No results yet.
+**Status:** in development. The THINGS-EEG2 data have been checked and explored
+for two participants (see the [protocol card](docs/things_eeg2_protocol.md)).
+No decoding results yet.
 
 ## Setup
 
@@ -26,3 +27,5 @@ uv pip install -e . --no-deps
 The repository contains no data. [`docs/data.md`](docs/data.md) lists the files,
 their sources and terms of use, and how to download them.
 `eegdec data verify` checks them against `datasets.lock.yaml`.
+[`docs/things_eeg2_protocol.md`](docs/things_eeg2_protocol.md) describes how the
+data were recorded and preprocessed, and what exploring them showed.
