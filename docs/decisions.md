@@ -145,3 +145,15 @@ considered, and why. Newest entries go at the bottom.
   exact. Each sequence began and ended with 750 ms of blank screen, so the
   first image of a sequence has no predecessor and the last ones lack some
   successors: the marks for the other images hold for most trials, not all.
+
+## The encoder's time window is not chosen from the test set
+
+- **Decision:** the EEG time window the encoder reads is chosen from the
+  training partition (for example by validation on held-out training images) or
+  taken from published settings, and recorded here when chosen. The test-set
+  reliability in `docs/things_eeg2_protocol.md`, which places image information
+  in roughly 60–500 ms, does not set it.
+- **Alternatives:** crop the epochs to 60–500 ms because test-set reliability is
+  high there.
+- **Reason:** the test partition scores every model. A setting chosen from
+  test-set statistics fits the data it is judged on and overstates accuracy.
