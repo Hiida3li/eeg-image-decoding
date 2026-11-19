@@ -31,11 +31,13 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/eegdec"]
+# foundations holds the from-scratch NumPy baselines, kept apart from the
+# eegdec library they are compared against.
+packages = ["src/eegdec", "foundations"]
 
 [tool.ruff]
 target-version = "py312"
-src = ["src", "tests"]
+src = ["src", ".", "tests"]
 
 [tool.ruff.lint]
 select = [
@@ -63,7 +65,7 @@ convention = "google"
 python_version = "3.12"
 strict = true
 warn_unreachable = true
-files = ["src", "tests"]
+files = ["src", "foundations", "tests"]
 mypy_path = "src"
 
 # MNE ships no type information.
