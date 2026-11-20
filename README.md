@@ -6,8 +6,19 @@ classification, 200-way zero-shot image retrieval on THINGS-EEG2, and image
 reconstruction.
 
 **Status:** in development. The THINGS-EEG2 data have been checked and explored
-for two participants (see the [protocol card](docs/things_eeg2_protocol.md)).
-No decoding results yet.
+for two participants (see the [protocol card](docs/things_eeg2_protocol.md)),
+and classic baselines written in NumPy have been compared on the training data.
+No results on the test set yet.
+
+## Results so far
+
+- **Classic baselines** ([details](docs/baselines.md)): telling 50 THINGS
+  concepts apart from one person's EEG, on images held out from the training
+  partition (chance 2%). A linear softmax classifier reaches 14% for both
+  sub-01 and sub-08 when 4 repetitions are averaged, and stays above chance
+  even for single repetitions (6–10%). k-nearest neighbors stays close to
+  chance. These come from one split of 100 validation images, so the 95%
+  interval of 14% spans 8.5–22%.
 
 ## Setup
 
