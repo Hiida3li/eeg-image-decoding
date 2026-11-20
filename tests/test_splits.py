@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from eegdec.data.splits import concept_split, hash_key, select
+from eegdec.data.splits import concept_folds, concept_split, hash_key, select
 
 ITEMS = [f"item{i:03d}" for i in range(100)]
 # Laid out like the THINGS-EEG2 training partition: 10 images per concept,
@@ -110,3 +110,37 @@ def test_concept_split_rejects_impossible_requests(
 def test_concept_split_needs_one_concept_per_image() -> None:
     with pytest.raises(ValueError, match="600 image ids but 599 concepts"):
         concept_split(IMAGE_IDS, CONCEPTS[:-1], n_concepts=5, n_validation=2, seed=0)
+
+
+def test_folds_spread_each_concept_evenly() -> None:
+    folds = concept_folds(IMAGE_IDS, CONCEPTS, n_folds=5, seed=0)
+    for concept in set(CONCEPTS):
+        rows = [r for r, c in enumerate(CONCEPTS) if c == concept]
+        assert sorted(np.bincount(folds[rows], minlength=5)) == [2] * 5
+    assert (
+        folds.tolist() == concept_folds(IMAGE_IDS, CONCEPTS, n_folds=5, seed=0).tolist()
+    )
+    assert (
+        folds.tolist() != concept_folds(IMAGE_IDS, CONCEPTS, n_folds=5, seed=1).tolist()
+    )
+
+
+def test_a_fold_depends_only_on_its_own_concept() -> None:
+    all_folds = concept_folds(IMAGE_IDS, CONCEPTS, n_folds=5, seed=0)
+    first_ten = concept_folds(IMAGE_IDS[:100], CONCEPTS[:100], n_folds=5, seed=0)
+    assert all_folds[:100].tolist() == first_ten.tolist()
+
+
+def test_folds_are_not_positions_within_the_concept() -> None:
+    folds = concept_folds(IMAGE_IDS, CONCEPTS, n_folds=5, seed=0)
+    by_position = (np.arange(len(IMAGE_IDS)) % 10) % 5
+    assert folds.tolist() != by_position.tolist()
+
+
+@pytest.mark.parametrize(
+    ("n_folds", "message"),
+    [(1, "n_folds must be at least 2, got 1"), (11, "has 10 images, fewer than 11")],
+)
+def test_folds_reject_impossible_requests(n_folds: int, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        concept_folds(IMAGE_IDS, CONCEPTS, n_folds=n_folds, seed=0)
