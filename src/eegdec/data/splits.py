@@ -98,6 +98,43 @@ def concept_split(
     )
 
 
+def concept_folds(
+    image_ids: Sequence[str],
+    concepts: Sequence[str],
+    *,
+    n_folds: int,
+    seed: int,
+) -> npt.NDArray[np.intp]:
+    """Cross-validation fold of every row, balanced within each concept.
+
+    Within a concept, images are ranked by their keys and dealt to the folds in
+    turn, so each concept spreads its images evenly and every fold holds every
+    concept. A row's fold depends only on the images of its own concept.
+    """
+    if len(image_ids) != len(concepts):
+        raise ValueError(
+            f"{len(image_ids)} image ids but {len(concepts)} concepts; "
+            "both must describe the same rows"
+        )
+    if n_folds < 2:
+        raise ValueError(f"n_folds must be at least 2, got {n_folds}")
+    rows_of: dict[str, list[int]] = {}
+    for row, concept in enumerate(concepts):
+        rows_of.setdefault(concept, []).append(row)
+    folds = np.empty(len(image_ids), dtype=np.intp)
+    for concept, rows in rows_of.items():
+        if len(rows) < n_folds:
+            raise ValueError(
+                f"concept {concept} has {len(rows)} images, fewer than {n_folds} folds"
+            )
+        ids = [image_ids[r] for r in rows]
+        ranked = sorted(ids, key=lambda image: (hash_key(seed, image), image))
+        fold_of = {image: rank % n_folds for rank, image in enumerate(ranked)}
+        for row in rows:
+            folds[row] = fold_of[image_ids[row]]
+    return folds
+
+
 def _columns(
     pairs: list[tuple[int, int]],
 ) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]:

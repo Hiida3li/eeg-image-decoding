@@ -1,0 +1,23 @@
+# Classification of THINGS concepts within the training partition, with the
+# NumPy baselines (foundations.classify). Test images are never read.
+seed: 0
+# About 50 concepts, as the project guide suggests; 2 of each concept's 10
+# images validate and the other 8 fit.
+n_concepts: 50
+n_validation: 2
+# Settings are chosen by cross-validation over the fitting images: 4 folds of
+# 2 images per concept.
+n_folds: 4
+# Repetitions averaged into one example; each training image has 4.
+repetitions_averaged: [1, 2, 4]
+# Window length of the window-mean features: 5 samples at 100 Hz.
+window_ms: 50
+# Grids that cross-validation searches.
+pca_components: [16, 64, 256]
+knn_k: [1, 5, 15, 30]
+softmax_reg: [0.001, 0.01, 0.1, 1.0]
+sgd:
+  learning_rate: 0.01
+  momentum: 0.9
+  batch_size: 64
+  epochs: 30
