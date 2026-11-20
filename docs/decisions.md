@@ -170,3 +170,20 @@ considered, and why. Newest entries go at the bottom.
   involved. Validation images come from the training partition, so settings
   are never tuned on the test images. The concept count follows the project
   guide's suggestion of about 50 concepts.
+
+## Design of the within-training classification
+
+- **Decision:** the classic baselines are compared on 50 training concepts
+  (seed 0). Examples average 1, 2 or 4 repetitions; features are the raw
+  signal, 50 ms window means or PCA; classifiers are kNN (L2 or correlation
+  distance) and a linear softmax. Every setting is chosen by 4-fold
+  cross-validation over the fitting images, with all examples of one image in
+  one fold, then refitted and scored once on the validation images. The whole
+  epoch is used.
+- **Alternatives:** tuning on the validation images; one fixed setting per
+  model; leave-one-image-out cross-validation; a cropped epoch.
+- **Reason:** the validation images stay as untouched as the test images will
+  be, so their accuracy is an honest estimate. Keeping an image's repetitions
+  in one fold stops a classifier from recognizing the image instead of the
+  concept (`tests/test_classify.py` checks this). The epoch is not cropped
+  because the time window must not be tuned on held-out data.
