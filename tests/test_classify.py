@@ -18,6 +18,7 @@ from foundations.classify import (
     leading_columns,
     run,
 )
+from foundations.mlp import TwoLayerNetwork
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ClassifyConfig(
@@ -30,6 +31,8 @@ CONFIG = ClassifyConfig(
     pca_components=(2, 8),
     knn_k=(1, 3),
     softmax_reg=(0.01, 1.0),
+    mlp_hidden=(4, 16),
+    mlp_reg=(0.01, 1.0),
     sgd=SGDConfig(learning_rate=0.05, momentum=0.9, batch_size=16, epochs=10),
 )
 CONFIG_YAML = """\
@@ -42,15 +45,21 @@ window_ms: 50
 pca_components: [2, 8]
 knn_k: [1, 3]
 softmax_reg: [0.01, 1.0]
+mlp_hidden: [4, 16]
+mlp_reg: [0.01, 1.0]
 sgd: {learning_rate: 0.05, momentum: 0.9, batch_size: 16, epochs: 10}
 """
 
 
-def synthetic(concept_size: float, image_size: float, seed: int = 0) -> EEGSplit:
+def synthetic(
+    concept_size: float, image_size: float, seed: int = 0, *, flipped: bool = False
+) -> EEGSplit:
     """8 concepts x 10 images x 4 repetitions x 3 channels x 20 time points.
 
     Each concept and each image adds its own fixed pattern, scaled by
-    `concept_size` and `image_size`, to unit noise in every repetition.
+    `concept_size` and `image_size`, to unit noise in every repetition. With
+    `flipped`, each image shows its concept's pattern with a random sign, so a
+    concept's examples average to zero and no linear score can pick it out.
     """
     rng = np.random.default_rng(seed)
     concepts = [f"{c:05d}_concept{c}" for c in range(1, 9) for _ in range(10)]
@@ -59,8 +68,10 @@ def synthetic(concept_size: float, image_size: float, seed: int = 0) -> EEGSplit
     concept_patterns = concept_size * rng.standard_normal((8, 1, 3, 20))
     image_patterns = image_size * rng.standard_normal((80, 1, 3, 20))
     noise = rng.standard_normal((80, 4, 3, 20))
+    signs = rng.choice([-1.0, 1.0], size=(80, 1, 1, 1)) if flipped else 1.0
+    concept_signal = signs * concept_patterns[labels]
     return EEGSplit(
-        eeg=(concept_patterns[labels] + image_patterns + noise).astype(np.float32),
+        eeg=(concept_signal + image_patterns + noise).astype(np.float32),
         image_ids=tuple(ids),
         concepts=tuple(concepts),
         channels=("O1", "Oz", "O2"),
@@ -73,11 +84,28 @@ def report() -> classify.Report:
     return run(synthetic(1.0, 0.0), CONFIG, sfreq_hz=100, subject=1)
 
 
+@pytest.fixture(scope="module")
+def flipped() -> tuple[classify.Report, list[dict[str, float]]]:
+    """A run on sign-flipped concepts, and the arguments of every network fit."""
+    fits: list[dict[str, float]] = []
+    fit = TwoLayerNetwork.fit
+    recorded = ("hidden", "reg", "seed", "n_classes")
+
+    def recording_fit(*args: Any, **kwargs: Any) -> TwoLayerNetwork:
+        fits.append({name: kwargs[name] for name in recorded})
+        return fit(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(TwoLayerNetwork, "fit", recording_fit)
+        data = synthetic(1.0, 0.0, flipped=True)
+        return run(data, CONFIG, sfreq_hz=100, subject=1), fits
+
+
 def test_every_cell_is_reported(report: classify.Report) -> None:
     assert (report.n_fitting_images, report.n_validation_images) == (48, 12)
     assert report.chance == pytest.approx(1 / 6)
     cells = {(r.repetitions_averaged, r.features, r.classifier) for r in report.results}
-    assert len(report.results) == len(cells) == 2 * 3 * 3
+    assert len(report.results) == len(cells) == 2 * 3 * 4
     # 48 fitting and 12 validation images, each with 4 repetitions.
     sizes = {
         (r.repetitions_averaged, r.n_fitting_examples, r.n_validation_examples)
@@ -94,6 +122,42 @@ def test_a_clear_concept_signal_is_learned(report: classify.Report) -> None:
         assert result.validation_accuracy > 2 * report.chance
         if result.repetitions_averaged == 4 and result.features != "windows":
             assert result.validation_accuracy >= 0.9
+
+
+def test_the_table_has_a_row_per_feature_set_and_classifier(
+    report: classify.Report,
+) -> None:
+    rows = classify.format_table(report).splitlines()[3:]
+    assert [row.split()[:2] for row in rows] == [
+        [kind, classifier]
+        for kind in classify.FEATURES
+        for classifier in classify.CLASSIFIERS
+    ]
+
+
+def test_the_hidden_layer_finds_concepts_a_linear_model_cannot(
+    flipped: tuple[classify.Report, list[dict[str, float]]],
+) -> None:
+    report, _ = flipped
+    accuracy = {
+        (r.repetitions_averaged, r.features, r.classifier): r.validation_accuracy
+        for r in report.results
+    }
+    for features in ("raw", "pca"):
+        assert accuracy[1, features, "mlp"] > 0.8
+        assert accuracy[1, features, "softmax"] < 0.4
+
+
+def test_every_network_setting_is_fitted(
+    flipped: tuple[classify.Report, list[dict[str, float]]],
+) -> None:
+    _, fits = flipped
+    settings = {(fit["hidden"], fit["reg"]) for fit in fits}
+    assert settings == {(4, 0.01), (4, 1.0), (16, 0.01), (16, 1.0)}
+    assert {(fit["seed"], fit["n_classes"]) for fit in fits} == {(0, 6)}
+    # Per averaging: 4 settings each for raw and windows and 8 for pca, in
+    # 4 folds, then one refit per feature set.
+    assert len(fits) == 2 * ((4 + 4 + 8) * 4 + 3)
 
 
 def test_averaging_repetitions_helps_a_weak_signal() -> None:
@@ -142,6 +206,12 @@ def test_candidate_settings_cross_the_grids() -> None:
     assert candidate_settings("softmax", "raw", CONFIG) == [
         {"reg": 0.01},
         {"reg": 1.0},
+    ]
+    assert candidate_settings("mlp", "windows", CONFIG) == [
+        {"hidden": 4.0, "reg": 0.01},
+        {"hidden": 4.0, "reg": 1.0},
+        {"hidden": 16.0, "reg": 0.01},
+        {"hidden": 16.0, "reg": 1.0},
     ]
     assert candidate_settings("knn-l2", "pca", CONFIG) == [
         {"n_components": 2.0, "k": 1.0},

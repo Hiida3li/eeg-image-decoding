@@ -4,11 +4,11 @@
 
 Only the training partition is read. Concepts and images are chosen by hash
 (`eegdec.data.splits`): per concept, some images fit the models and the rest
-validate them. Every setting (kNN's k, the L2 strength, the number of PCA
-components) is chosen by cross-validation over the fitting images, with all
-examples of one image in the same fold. The chosen setting is then refitted on
-all fitting images and scored once on the validation images, so the validation
-images never influence a choice.
+validate them. Every setting (kNN's k, the L2 strength, the hidden-layer
+width, the number of PCA components) is chosen by cross-validation over the
+fitting images, with all examples of one image in the same fold. The chosen
+setting is then refitted on all fitting images and scored once on the
+validation images, so the validation images never influence a choice.
 """
 
 import argparse
@@ -35,10 +35,11 @@ from eegdec.data.splits import concept_folds, concept_split
 from eegdec.data.things_eeg2 import EEGSplit, load_things_eeg2
 from foundations.features import FeatureKind, FeaturePipeline, pseudo_trials
 from foundations.knn import KNearestNeighbors
+from foundations.mlp import TwoLayerNetwork
 from foundations.softmax import SGD, SoftmaxClassifier
 
-Classifier = Literal["knn-l2", "knn-correlation", "softmax"]
-CLASSIFIERS: tuple[Classifier, ...] = ("knn-l2", "knn-correlation", "softmax")
+Classifier = Literal["knn-l2", "knn-correlation", "softmax", "mlp"]
+CLASSIFIERS: tuple[Classifier, ...] = ("knn-l2", "knn-correlation", "softmax", "mlp")
 FEATURES: tuple[FeatureKind, ...] = ("raw", "windows", "pca")
 
 DEFAULT_CONFIG = Path("configs/foundations/classify50.yaml")
@@ -49,10 +50,12 @@ FloatArray = npt.NDArray[np.float64]
 IndexArray = npt.NDArray[np.intp]
 Setting = dict[str, float]
 Positive = Annotated[int, Field(ge=1)]
+NonNegative = Annotated[float, Field(ge=0)]
+Model = KNearestNeighbors | SoftmaxClassifier | TwoLayerNetwork
 
 
 class SGDConfig(FrozenConfig):
-    """Minibatch SGD settings of the softmax classifier."""
+    """Minibatch SGD settings, shared by the softmax classifier and the network."""
 
     learning_rate: float = Field(gt=0)
     momentum: float = Field(ge=0, lt=1)
@@ -71,7 +74,9 @@ class ClassifyConfig(FrozenConfig):
     window_ms: int = Field(gt=0)
     pca_components: tuple[Positive, ...] = Field(min_length=1)
     knn_k: tuple[Positive, ...] = Field(min_length=1)
-    softmax_reg: tuple[Annotated[float, Field(ge=0)], ...] = Field(min_length=1)
+    softmax_reg: tuple[NonNegative, ...] = Field(min_length=1)
+    mlp_hidden: tuple[Positive, ...] = Field(min_length=1)
+    mlp_reg: tuple[NonNegative, ...] = Field(min_length=1)
     sgd: SGDConfig
 
 
@@ -209,11 +214,17 @@ def candidate_settings(
         if kind == "pca"
         else [{}]
     )
-    own: list[Setting] = (
-        [{"reg": reg} for reg in config.softmax_reg]
-        if classifier == "softmax"
-        else [{"k": float(k)} for k in config.knn_k]
-    )
+    own: list[Setting]
+    if classifier == "softmax":
+        own = [{"reg": reg} for reg in config.softmax_reg]
+    elif classifier == "mlp":
+        own = [
+            {"hidden": float(hidden), "reg": reg}
+            for hidden in config.mlp_hidden
+            for reg in config.mlp_reg
+        ]
+    else:
+        own = [{"k": float(k)} for k in config.knn_k]
     return [a | b for a in shared for b in own]
 
 
@@ -337,12 +348,26 @@ def _accuracy(
     eval_labels: IndexArray,
     config: ClassifyConfig,
 ) -> float:
+    model: Model
+    # Both trained models use the same optimizer settings and seed, so the
+    # comparison changes the model, not the training.
+    sgd = SGD(**config.sgd.model_dump())
     if classifier == "softmax":
-        model: KNearestNeighbors | SoftmaxClassifier = SoftmaxClassifier.fit(
+        model = SoftmaxClassifier.fit(
             fit_features,
             fit_labels,
             reg=setting["reg"],
-            sgd=SGD(**config.sgd.model_dump()),
+            sgd=sgd,
+            seed=config.seed,
+            n_classes=config.n_concepts,
+        )
+    elif classifier == "mlp":
+        model = TwoLayerNetwork.fit(
+            fit_features,
+            fit_labels,
+            hidden=int(setting["hidden"]),
+            reg=setting["reg"],
+            sgd=sgd,
             seed=config.seed,
             n_classes=config.n_concepts,
         )
