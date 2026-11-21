@@ -187,3 +187,21 @@ considered, and why. Newest entries go at the bottom.
   in one fold stops a classifier from recognizing the image instead of the
   concept (`tests/test_classify.py` checks this). The epoch is not cropped
   because the time window must not be tuned on held-out data.
+
+## The two-layer network in the classification comparison
+
+- **Decision:** the two-layer network (affine → ReLU → affine, He-initialized
+  first layer, L2 penalty on both weight matrices) joins the comparison as a
+  fourth classifier. Its hidden width (64 or 256) and L2 penalty (0.001–1) are
+  chosen by the same cross-validation as every other setting. It trains with
+  the softmax classifier's optimizer settings (learning rate 0.01, momentum
+  0.9, batch 64, 30 epochs) and seed. Before the run, "the network beats the
+  linear model" was defined as scoring higher than softmax in at least 14 of
+  the 18 matching cells.
+- **Alternatives:** a learning rate and epoch count tuned for the network;
+  early stopping; a fixed number of SGD updates instead of epochs.
+- **Reason:** with the same optimizer and seed, a difference between the two
+  models comes from the hidden layer, not from how they were trained. Fixing
+  the rule before the run keeps the result from being read in the network's
+  favor afterwards. A fixed number of epochs gives fits on averaged examples
+  fewer updates; `docs/baselines.md` lists this as an open check.

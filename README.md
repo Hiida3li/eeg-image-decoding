@@ -7,8 +7,8 @@ reconstruction.
 
 **Status:** in development. The THINGS-EEG2 data have been checked and explored
 for two participants (see the [protocol card](docs/things_eeg2_protocol.md)),
-and classic baselines written in NumPy have been compared on the training data.
-No results on the test set yet.
+and classic baselines and a two-layer network, written in NumPy, have been
+compared on the training data. No results on the test set yet.
 
 ## Results so far
 
@@ -17,8 +17,11 @@ No results on the test set yet.
   partition (chance 2%). A linear softmax classifier reaches 14% for both
   sub-01 and sub-08 when 4 repetitions are averaged, and stays above chance
   even for single repetitions (6–10%). k-nearest neighbors stays close to
-  chance. These come from one split of 100 validation images, so the 95%
-  interval of 14% spans 8.5–22%.
+  chance. A two-layer neural network, with backpropagation written by hand,
+  does not beat the linear classifier: it is level with it on single
+  repetitions and falls behind as averaging leaves fewer examples. These come
+  from one split of 100 validation images, so the 95% interval of 14% spans
+  8.5–22%.
 
 ## Setup
 
