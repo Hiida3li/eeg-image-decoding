@@ -16,6 +16,11 @@ window_ms: 50
 pca_components: [16, 64, 256]
 knn_k: [1, 5, 15, 30]
 softmax_reg: [0.001, 0.01, 0.1, 1.0]
+# Two-layer network: a narrow and a wide hidden layer, with the same L2 grid
+# as the softmax classifier.
+mlp_hidden: [64, 256]
+mlp_reg: [0.001, 0.01, 0.1, 1.0]
+# The softmax classifier and the network train with the same optimizer.
 sgd:
   learning_rate: 0.01
   momentum: 0.9
