@@ -14,6 +14,9 @@ dependencies = [
     "numpy==2.5.5",
     "pydantic==2.14.3",
     "pyyaml==6.0.3",
+    # PyPI's Linux wheels of torch depend on NVIDIA's CUDA libraries; the
+    # universal lock pins those for Linux only, and macOS installs skip them.
+    "torch==2.15.0",
 ]
 
 [project.scripts]
