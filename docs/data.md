@@ -59,14 +59,17 @@ things_eeg2/
 └── image_set/
     ├── LICENSE.txt
     ├── image_metadata.npy
-    └── test_images/
-        ├── 00001_aircraft_carrier/aircraft_carrier_06s.jpg
-        ├── …
-        └── 00200_wok/wok_12s.jpg
+    ├── test_images/
+    │   ├── 00001_aircraft_carrier/aircraft_carrier_06s.jpg
+    │   ├── …
+    │   └── 00200_wok/wok_12s.jpg
+    └── training_images/
+        └── 1,654 concept folders of 10 images each
 ```
 
 `datasets.lock.yaml` records exactly these files: the preprocessed EEG of
-participants 1 and 8, the test images, the image metadata and the license.
+participants 1 and 8, the 200 test and 16,540 training images, the image
+metadata and the license. With one record per image it is about 3 MB.
 
 ## Download and unpack
 
@@ -80,6 +83,7 @@ for s in 01 08; do
   unzip -j ~/Downloads/sub-$s.zip -d "$DATA/preprocessed_data/sub-$s"
 done
 unzip ~/Downloads/test_images.zip -d "$DATA/image_set"
+unzip ~/Downloads/training_images.zip -d "$DATA/image_set"
 mv ~/Downloads/image_metadata.npy ~/Downloads/LICENSE.txt "$DATA/image_set/"
 ```
 
@@ -89,7 +93,8 @@ folders instead:
 
 ```bash
 mv ~/Downloads/sub-01 ~/Downloads/sub-08 "$DATA/preprocessed_data/"
-mv ~/Downloads/test_images ~/Downloads/image_metadata.npy ~/Downloads/LICENSE.txt "$DATA/image_set/"
+mv ~/Downloads/test_images ~/Downloads/training_images "$DATA/image_set/"
+mv ~/Downloads/image_metadata.npy ~/Downloads/LICENSE.txt "$DATA/image_set/"
 ```
 
 ## Check
