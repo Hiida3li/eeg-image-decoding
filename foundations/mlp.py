@@ -87,6 +87,37 @@ def loss_and_gradients(
     return float(loss), gradients
 
 
+def checked_inputs(
+    features: npt.ArrayLike,
+    labels: npt.ArrayLike,
+    *,
+    hidden: int,
+    reg: float,
+    n_classes: int | None,
+) -> tuple[FloatArray, IndexArray, int]:
+    """Examples and labels as arrays, and the number of classes.
+
+    Both the NumPy and the PyTorch network check their training inputs here,
+    so the two reject the same mistakes with the same messages.
+    """
+    x = np.asarray(features, dtype=np.float64)
+    y = np.asarray(labels, dtype=np.intp)
+    if x.ndim != 2:
+        raise ValueError(f"expected examples x features, got shape {x.shape}")
+    if y.shape != (x.shape[0],):
+        raise ValueError(f"{x.shape[0]} examples but labels of shape {y.shape}")
+    if y.size == 0 or y.min() < 0:
+        raise ValueError("labels must be non-negative, with at least one example")
+    if hidden < 1:
+        raise ValueError(f"hidden must be at least 1, got {hidden}")
+    if reg < 0:
+        raise ValueError(f"reg must not be negative, got {reg}")
+    classes = int(y.max()) + 1 if n_classes is None else n_classes
+    if classes <= y.max():
+        raise ValueError(f"label {y.max()} does not fit {classes} classes")
+    return x, y, classes
+
+
 @dataclass(frozen=True)
 class TwoLayerNetwork:
     """Trained parameters and the loss on the fitting data after each epoch."""
@@ -112,22 +143,9 @@ class TwoLayerNetwork:
         One generator, created from `seed`, draws the initial parameters (unless
         `initial` is given) and then the order of examples in every epoch.
         """
-        x = np.asarray(features, dtype=np.float64)
-        y = np.asarray(labels, dtype=np.intp)
-        if x.ndim != 2:
-            raise ValueError(f"expected examples x features, got shape {x.shape}")
-        if y.shape != (x.shape[0],):
-            raise ValueError(f"{x.shape[0]} examples but labels of shape {y.shape}")
-        if y.size == 0 or y.min() < 0:
-            raise ValueError("labels must be non-negative, with at least one example")
-        if hidden < 1:
-            raise ValueError(f"hidden must be at least 1, got {hidden}")
-        if reg < 0:
-            raise ValueError(f"reg must not be negative, got {reg}")
-        classes = int(y.max()) + 1 if n_classes is None else n_classes
-        if classes <= y.max():
-            raise ValueError(f"label {y.max()} does not fit {classes} classes")
-
+        x, y, classes = checked_inputs(
+            features, labels, hidden=hidden, reg=reg, n_classes=n_classes
+        )
         rng = np.random.default_rng(seed)
         # Every update builds new arrays, so `initial` itself is never changed.
         params = (
