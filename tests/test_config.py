@@ -3,8 +3,16 @@
 from pathlib import Path
 
 import pytest
+import yaml
 
-from eegdec.config import ConfigError, PathsConfig, ThingsEEG2Config, load_config
+from eegdec import config as config_module
+from eegdec.config import (
+    ConfigError,
+    PathsConfig,
+    ThingsEEG2Config,
+    load_config,
+    yaml_loader,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 THINGS_EEG2_YAML = REPO_ROOT / "configs" / "data" / "things_eeg2.yaml"
@@ -125,6 +133,8 @@ def test_invalid_values_are_rejected(
     ("text", "expected"),
     [
         ("subjects: [1, 8\n", "invalid YAML"),
+        # A safe loader refuses to build Python objects from tags.
+        ("subjects: !!python/name:os.system\n", "invalid YAML"),
         ("- 1\n- 2\n", "expected a mapping of settings"),
         ("", "expected a mapping of settings"),
     ],
@@ -133,6 +143,64 @@ def test_malformed_files_are_rejected(tmp_path: Path, text: str, expected: str) 
     problems = problems_for(write_yaml(tmp_path, text))
     assert len(problems) == 1
     assert expected in problems[0]
+
+
+# Values whose parsing could differ between the two parsers: numbers, booleans
+# and dates in YAML 1.1 spellings, quoting, escapes, non-ASCII text, block
+# scalars, flow collections, anchors, and a lock record.
+TRICKY_YAML = """\
+# comment
+numbers: [0o17, 0x1F, 1_000, .5, -.inf, 1e3, 1.0e3, -200, "800"]
+flags: [yes, no, on, off, true, ~, null]
+dates: [2026-11-24, 2026-11-24T10:00:00Z]
+text: ["Größe", 'it''s', "tab\\tand \\u00d7", plain text: with colon]
+literal: |
+  line one
+    indented line
+folded: >
+  folded
+  lines
+flow: {a: [1, {b: 2}], c: []}
+base: &base {lr: 0.01, momentum: 0.9}
+copy: *base
+files:
+- path: things_eeg2/image_set/training_images/00001_aardvark/aardvark_01b.jpg
+  size: 61234
+  sha256: 0e1234567890abcdef0e1234567890abcdef0e1234567890abcdef0e12345678
+"""
+
+
+def test_the_loader_uses_libyaml_only_when_present() -> None:
+    assert yaml_loader(with_libyaml=False) is yaml.SafeLoader
+    if yaml.__with_libyaml__:
+        assert yaml_loader() is yaml.CSafeLoader
+
+
+def test_configs_are_parsed_with_the_chosen_loader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def python_parser() -> type[yaml.SafeLoader]:
+        calls.append("parsed")
+        return yaml.SafeLoader
+
+    monkeypatch.setattr(config_module, "yaml_loader", python_parser)
+    load_config(write_yaml(tmp_path, VALID_SETTINGS), ThingsEEG2Config)
+    assert calls == ["parsed"]
+
+
+@pytest.mark.skipif(not yaml.__with_libyaml__, reason="PyYAML built without libyaml")
+@pytest.mark.parametrize(
+    "path",
+    [*sorted((REPO_ROOT / "configs").rglob("*.yaml")), None],
+    ids=lambda path: "tricky" if path is None else path.name,
+)
+def test_both_parsers_read_the_same_values(path: Path | None) -> None:
+    text = TRICKY_YAML if path is None else path.read_text(encoding="utf-8")
+    python = yaml.load(text, Loader=yaml.SafeLoader)
+    assert python  # a parser that returned nothing would match trivially
+    assert yaml.load(text, Loader=yaml.CSafeLoader) == python
 
 
 def test_missing_file_is_reported(tmp_path: Path) -> None:
