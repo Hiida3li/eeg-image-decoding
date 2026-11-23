@@ -7,6 +7,7 @@ full traceback.
 
 import argparse
 import sys
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from eegdec.data.manifest import (
     verify_files,
     write_manifest,
 )
-from eegdec.data.things_eeg2 import load_things_eeg2
+from eegdec.data.things_eeg2 import Partition, load_things_eeg2
 
 DEFAULT_MANIFEST = Path("datasets.lock.yaml")
 DEFAULT_DATA_CONFIG = Path("configs/data/things_eeg2.yaml")
@@ -62,6 +63,27 @@ def _parser() -> argparse.ArgumentParser:
     )
     _add_manifest_option(explore)
     explore.set_defaults(handler=_explore)
+
+    embed = commands.add_parser("embed", help="compute and cache embeddings")
+    embed_commands = embed.add_subparsers(required=True, metavar="what")
+    images = embed_commands.add_parser(
+        "images", help="CLIP ViT-L/14 embeddings of the THINGS-EEG2 images"
+    )
+    images.add_argument(
+        "--partition",
+        choices=["training", "test"],
+        action="append",
+        help="partition to embed; repeat for both (default: both)",
+    )
+    images.add_argument(
+        "--device",
+        choices=["auto", "mps", "cuda", "cpu"],
+        default="auto",
+        help="device for the image encoder (default: auto)",
+    )
+    images.add_argument("--batch-size", type=int, default=64)
+    _add_manifest_option(images)
+    images.set_defaults(handler=_embed_images)
     return parser
 
 
@@ -142,6 +164,63 @@ def _explore(args: argparse.Namespace) -> int:
     )
     print(f"wrote {len(written)} files to {out_dir}")
     return 0
+
+
+def _embed_images(args: argparse.Namespace) -> int:
+    # Imported here so the other commands start without loading torch.
+    from eegdec import image_embeddings as embeddings
+
+    paths = PathsConfig.from_env()
+    root = _data_root(paths)
+    manifest = load_config(args.manifest, Manifest)
+    partitions: list[Partition] = args.partition or ["training", "test"]
+    # Every image is checked before the 1.7 GB of weights are loaded.
+    images = {p: embeddings.read_images(root, manifest, p) for p in partitions}
+    teacher = embeddings.CLIP_VIT_L_14
+    device = embeddings.pick_device(args.device)
+    encode, preprocess = embeddings.load_teacher(
+        teacher, paths.cache_root / "huggingface", device
+    )
+    out_dir = embeddings.embeddings_dir(paths.cache_root, teacher)
+    written = []
+    for partition in partitions:
+        image_ids, contents = images[partition]
+        start = time.perf_counter()
+        vectors = embeddings.embed_images(
+            contents,
+            encode=encode,
+            preprocess=preprocess,
+            device=device,
+            batch_size=args.batch_size,
+            progress=_progress(partition, len(contents)),
+        )
+        written += embeddings.save_embeddings(
+            out_dir,
+            partition,
+            image_ids,
+            vectors,
+            embeddings.teacher_info(teacher, device),
+        )
+        seconds = time.perf_counter() - start
+        print(
+            f"{partition}: {vectors.shape[0]} images, {vectors.shape[1]} dimensions, "
+            f"{seconds:.0f} s on {device.type}"
+        )
+    print(f"wrote {len(written)} files to {out_dir}")
+    return 0
+
+
+def _progress(partition: str, total: int, every: int = 1024) -> Callable[[int], None]:
+    """A progress line on stderr whenever another `every` images are done."""
+    last = 0
+
+    def report(done: int) -> None:
+        nonlocal last
+        if done // every > last // every or done == total:
+            print(f"{partition}: {done}/{total}", file=sys.stderr, flush=True)
+        last = done
+
+    return report
 
 
 def _summary(manifest: Manifest) -> str:
