@@ -109,6 +109,15 @@ def test_invalid_manifests_are_rejected(
     )
 
 
+def test_each_duplicate_path_is_named_once_in_order(tmp_path: Path) -> None:
+    path = tmp_path / "datasets.lock.yaml"
+    records = [GOOD_RECORD | {"path": p} for p in ("b", "a", "c", "b", "a", "b")]
+    path.write_text(yaml.safe_dump({"files": records}), encoding="utf-8")
+    with pytest.raises(ConfigError) as caught:
+        load_config(path, Manifest)
+    assert caught.value.problems == [f"error: {path}: files: duplicate paths: a, b"]
+
+
 def test_cli_records_then_verifies(
     data_root: Path,
     tmp_path: Path,

@@ -7,6 +7,7 @@ or unexpected file is reported at once.
 """
 
 import hashlib
+from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 
@@ -47,8 +48,10 @@ class Manifest(FrozenConfig):
     def _paths_must_be_unique(
         cls, files: tuple[FileRecord, ...]
     ) -> tuple[FileRecord, ...]:
-        paths = [record.path for record in files]
-        duplicates = sorted({p for p in paths if paths.count(p) > 1})
+        # One pass over the paths: the lock holds one record per image, and
+        # comparing every path with every other would take seconds.
+        counts = Counter(record.path for record in files)
+        duplicates = sorted(path for path, count in counts.items() if count > 1)
         if duplicates:
             raise ValueError(f"duplicate paths: {', '.join(duplicates)}")
         return files
