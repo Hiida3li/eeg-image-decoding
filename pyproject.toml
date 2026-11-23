@@ -12,11 +12,14 @@ dependencies = [
     "matplotlib==3.11.2",
     "mne==1.13.2",
     "numpy==2.5.5",
+    "open-clip-torch==4.2.2",
     "pydantic==2.14.3",
     "pyyaml==6.0.3",
     # PyPI's Linux wheels of torch depend on NVIDIA's CUDA libraries; the
     # universal lock pins those for Linux only, and macOS installs skip them.
     "torch==2.15.0",
+    # Built against one torch release: 0.29.2 was released with torch 2.15.0.
+    "torchvision==0.29.2",
 ]
 
 [project.scripts]
@@ -71,9 +74,9 @@ warn_unreachable = true
 files = ["src", "foundations", "tests"]
 mypy_path = "src"
 
-# MNE ships no type information.
+# MNE, OpenCLIP and torchvision ship no type information.
 [[tool.mypy.overrides]]
-module = ["mne", "mne.*"]
+module = ["mne", "mne.*", "open_clip", "open_clip.*", "torchvision", "torchvision.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
