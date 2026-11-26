@@ -12,6 +12,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from eegdec.config import ConfigError, PathsConfig, ThingsEEG2Config, load_config
+from eegdec.data import things_eeg2
 from eegdec.data.manifest import (
     Manifest,
     build_manifest,
@@ -66,15 +67,23 @@ def _parser() -> argparse.ArgumentParser:
 
     embed = commands.add_parser("embed", help="compute and cache embeddings")
     embed_commands = embed.add_subparsers(required=True, metavar="what")
+    pack = embed_commands.add_parser(
+        "pack",
+        help="check the THINGS-EEG2 images and resize them for CLIP ViT-L/14",
+    )
+    _add_partition_option(pack, "pack")
+    pack.add_argument(
+        "--workers",
+        type=int,
+        default=8,
+        help="threads decoding images (default: 8)",
+    )
+    _add_manifest_option(pack)
+    pack.set_defaults(handler=_embed_pack)
     images = embed_commands.add_parser(
-        "images", help="CLIP ViT-L/14 embeddings of the THINGS-EEG2 images"
+        "images", help="CLIP ViT-L/14 embeddings of the packed images"
     )
-    images.add_argument(
-        "--partition",
-        choices=["training", "test"],
-        action="append",
-        help="partition to embed; repeat for both (default: both)",
-    )
+    _add_partition_option(images, "embed")
     images.add_argument(
         "--device",
         choices=["auto", "mps", "cuda", "cpu"],
@@ -82,9 +91,17 @@ def _parser() -> argparse.ArgumentParser:
         help="device for the image encoder (default: auto)",
     )
     images.add_argument("--batch-size", type=int, default=64)
-    _add_manifest_option(images)
     images.set_defaults(handler=_embed_images)
     return parser
+
+
+def _add_partition_option(command: argparse.ArgumentParser, verb: str) -> None:
+    command.add_argument(
+        "--partition",
+        choices=["training", "test"],
+        action="append",
+        help=f"partition to {verb}; repeat for both (default: both)",
+    )
 
 
 def _add_manifest_option(command: argparse.ArgumentParser) -> None:
@@ -166,7 +183,7 @@ def _explore(args: argparse.Namespace) -> int:
     return 0
 
 
-def _embed_images(args: argparse.Namespace) -> int:
+def _embed_pack(args: argparse.Namespace) -> int:
     # Imported here so the other commands start without loading torch.
     from eegdec import image_embeddings as embeddings
 
@@ -174,34 +191,77 @@ def _embed_images(args: argparse.Namespace) -> int:
     root = _data_root(paths)
     manifest = load_config(args.manifest, Manifest)
     partitions: list[Partition] = args.partition or ["training", "test"]
-    # Every image is checked before the 1.7 GB of weights are loaded. Each
-    # part reports its time on stderr, so a slow run shows where it waits.
+    teacher = embeddings.CLIP_VIT_L_14
+    preprocessing = embeddings.teacher_preprocessing(teacher)
+    # Every image of every partition is checked before anything is written.
     images = {}
     for partition in partitions:
         start = time.perf_counter()
-        images[partition] = embeddings.read_images(root, manifest, partition)
-        count = len(images[partition][0])
-        _report(f"checked {count} {partition} images", start)
+        total = things_eeg2.PARTITION_SIZES[partition][0]
+        images[partition] = embeddings.read_images(
+            root,
+            manifest,
+            partition,
+            progress=_progress(f"{partition} images read", total, every=1024),
+        )
+        _report(f"checked {total} {partition} images", start)
+    out_dir = embeddings.pixels_dir(paths.cache_root, teacher)
+    written = []
+    for partition in partitions:
+        image_ids, contents = images.pop(partition)
+        start = time.perf_counter()
+        pixels = embeddings.pack_images(
+            contents,
+            preprocessing.resize_crop,
+            workers=args.workers,
+            progress=_progress(f"{partition} images packed", len(contents), every=1024),
+        )
+        written += embeddings.save_pixels(out_dir, partition, image_ids, pixels)
+        seconds = time.perf_counter() - start
+        height, width = pixels.shape[1:3]
+        print(
+            f"{partition}: {len(image_ids)} images, {height} x {width} pixels, "
+            f"{seconds:.0f} s"
+        )
+    print(f"wrote {len(written)} files to {out_dir}")
+    return 0
+
+
+def _embed_images(args: argparse.Namespace) -> int:
+    # Imported here so the other commands start without loading torch.
+    from eegdec import image_embeddings as embeddings
+
+    paths = PathsConfig.from_env()
+    partitions: list[Partition] = args.partition or ["training", "test"]
     teacher = embeddings.CLIP_VIT_L_14
+    # The packed images are loaded and checked before the 1.7 GB of weights.
+    # Each part reports its time on stderr, so a slow run shows where it waits.
+    packed = {}
+    for partition in partitions:
+        start = time.perf_counter()
+        packed[partition] = embeddings.load_pixels(paths.cache_root, teacher, partition)
+        count = len(packed[partition][0])
+        _report(f"loaded {count} packed {partition} images", start)
     device = embeddings.pick_device(args.device)
     start = time.perf_counter()
     weights = embeddings.fetch_weights(teacher, paths.cache_root / "huggingface")
     _report("weights ready", start)
     start = time.perf_counter()
-    encode, preprocess = embeddings.build_encoder(teacher, weights, device)
+    encode = embeddings.build_encoder(teacher, weights, device)
     _report(f"model on {device.type}", start)
+    preprocessing = embeddings.teacher_preprocessing(teacher)
     out_dir = embeddings.embeddings_dir(paths.cache_root, teacher)
     written = []
     for partition in partitions:
-        image_ids, contents = images[partition]
+        image_ids, pixels = packed.pop(partition)
         start = time.perf_counter()
-        vectors = embeddings.embed_images(
-            contents,
+        vectors = embeddings.embed_pixels(
+            pixels,
             encode=encode,
-            preprocess=preprocess,
+            preprocessing=preprocessing,
             device=device,
             batch_size=args.batch_size,
-            progress=_progress(partition, len(contents)),
+            progress=_progress(f"{partition} images embedded", len(pixels)),
         )
         written += embeddings.save_embeddings(
             out_dir,
@@ -225,8 +285,8 @@ def _report(what: str, start: float) -> None:
     print(f"{what} in {seconds:.0f} s", file=sys.stderr, flush=True)
 
 
-def _progress(partition: str, total: int, every: int = 256) -> Callable[[int], None]:
-    """A progress line on stderr whenever another `every` images are done."""
+def _progress(what: str, total: int, every: int = 256) -> Callable[[int], None]:
+    """A progress line on stderr whenever another `every` items are done."""
     start = time.perf_counter()
     last = 0
 
@@ -235,7 +295,7 @@ def _progress(partition: str, total: int, every: int = 256) -> Callable[[int], N
         if done // every > last // every or done == total:
             seconds = time.perf_counter() - start
             print(
-                f"{partition}: {done}/{total} after {seconds:.0f} s",
+                f"{what}: {done}/{total} after {seconds:.0f} s",
                 file=sys.stderr,
                 flush=True,
             )

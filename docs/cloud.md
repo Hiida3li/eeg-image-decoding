@@ -10,8 +10,8 @@ commands that start the work.
 | Where | What |
 |---|---|
 | Local machine | git, ruff, mypy, the unit tests, `modal run` |
-| Modal, CPU | downloading THINGS-EEG2 from OSF, checking it against `datasets.lock.yaml` |
-| Modal, L4 GPU | CLIP ViT-L/14 image embeddings |
+| Modal, CPU | downloading THINGS-EEG2 from OSF, checking it against `datasets.lock.yaml`; packing the images for the image encoder |
+| Modal, L4 GPU | CLIP ViT-L/14 image embeddings of the packed images |
 
 The app is defined in [`src/eegdec/cloud.py`](../src/eegdec/cloud.py). Its
 container installs the same pinned `requirements/dev.lock` and Python 3.12.16
@@ -74,8 +74,8 @@ of its path.
 Run from the repository root, because the container is built from files in it:
 
 ```bash
-modal run -m eegdec.cloud                  # fetch, embed and check, in order
-modal run -m eegdec.cloud --task fetch     # or one task: fetch, embed, check
+modal run -m eegdec.cloud                  # fetch, pack, embed and check, in order
+modal run -m eegdec.cloud --task fetch     # or one task: fetch, pack, embed, check
 ```
 
 - **fetch** finds each file through OSF's public API by name, downloads only
@@ -83,11 +83,19 @@ modal run -m eegdec.cloud --task fetch     # or one task: fetch, embed, check
   size and SHA-256 match `datasets.lock.yaml`. Archives must also match the
   SHA-256 that OSF lists for them. It ends with `eegdec data verify` over the
   whole data root.
-- **embed** runs `eegdec embed images --device cuda` with 8 CPU cores beside
-  the GPU. The weights are fetched once into `/cache` and checked against
-  their pinned SHA-256. It prints how long checking the images, getting the
-  weights and building the model took, then a progress line every 256
-  images.
+- **pack** runs `eegdec embed pack` on 8 CPU cores. It reads and checks all
+  16,740 images, resizes and crops each as CLIP's preprocessing does, and
+  saves each partition's 8-bit pixels as one array under
+  `/cache/image_pixels`, about 2.5 GB in all. It prints a line every 1,024
+  images read and packed.
+- **embed** runs `eegdec embed images --device cuda`. It loads the two packed
+  arrays, so the GPU container never reads the image files: a GPU container
+  had not got through the 16,540 training images after 35 minutes, while a
+  CPU container read and checked all the files in about 80 seconds. The weights are fetched
+  once into `/cache` and checked against their pinned SHA-256. Scaling and
+  normalization run on the GPU and give exactly the input of CLIP's full
+  transform. It prints how long loading, getting the weights and building the
+  model took, then a line every 256 images embedded.
 - **check** prints each embedding table's shape and norms, and how many
   training images have a nearest neighbor of their own concept.
 
@@ -101,10 +109,14 @@ task that is running alive, not the ones after it. Follow the log by app ID
 (the `ap-…` part of the "View run at" link):
 
 ```bash
+modal run --detach -m eegdec.cloud --task pack     # then, once it has finished:
 modal run --detach -m eegdec.cloud --task embed
 modal app logs <app-id> -f     # follow the log again from any terminal
 modal app stop <app-id>        # cancel the run
 ```
+
+GPU containers can be preempted. Modal then restarts the task from the
+beginning with the same input, which costs embed only a few minutes.
 
 ## Inspecting and cleaning up
 

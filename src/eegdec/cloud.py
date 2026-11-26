@@ -5,8 +5,8 @@ root, the cache and the runs, laid out exactly as on a local machine, so the
 same `eegdec` code and the same `datasets.lock.yaml` apply unchanged. Run from
 the repository root:
 
-    modal run -m eegdec.cloud                 # fetch, embed, check
-    modal run -m eegdec.cloud --task fetch    # one of fetch, embed, check
+    modal run -m eegdec.cloud                 # fetch, pack, embed, check
+    modal run -m eegdec.cloud --task fetch    # one of fetch, pack, embed, check
 
 The data come from OSF, found by file name through OSF's public API. Every
 file is checked against the manifest as it is written, so the Volume holds
@@ -263,7 +263,8 @@ PYTHON = "3.12.16"
 UV = "0.13.7"
 PROJECT = "/root/project"
 VOLUME_MOUNT = "/vol"
-EMBED_CPUS = 8  # cores for the embedding; Modal's default request is 0.125
+PACK_CPUS = 8  # cores for decoding images; Modal's default request is 0.125
+EMBED_CPUS = 2  # the GPU container only loads arrays and builds the model
 # The cache and the runs sit beside the data root, not inside it, so the
 # manifest check of the data root never sees them.
 ENVIRONMENT = {
@@ -320,6 +321,22 @@ def fetch_data() -> None:
         raise RuntimeError("the data root does not match the manifest")
 
 
+@app.function(volumes={VOLUME_MOUNT: volume}, cpu=PACK_CPUS, timeout=3600, memory=16384)
+def pack_images() -> None:
+    """Check, resize and crop both partitions' images into one array each.
+
+    This reads the 16,740 image files. A CPU container read and checked them
+    in about 80 seconds; a GPU container had not got through them after 35
+    minutes. So the GPU container only ever reads the two packed arrays.
+    """
+    from eegdec.cli import main
+
+    status = main(["embed", "pack", "--workers", str(PACK_CPUS)])
+    volume.commit()
+    if status != 0:
+        raise RuntimeError("packing failed")
+
+
 @app.function(
     volumes={VOLUME_MOUNT: volume},
     gpu="L4",
@@ -328,13 +345,12 @@ def fetch_data() -> None:
     memory=16384,
 )
 def embed_images() -> None:
-    """Embed both partitions with CLIP ViT-L/14 on the GPU."""
+    """Embed both packed partitions with CLIP ViT-L/14 on the GPU."""
     import torch
 
     from eegdec.cli import main
 
-    # Building the model and preprocessing the images run on the CPU; let
-    # torch use every requested core for them.
+    # Building the model runs on the CPU; let torch use the requested cores.
     torch.set_num_threads(EMBED_CPUS)
     status = main(["embed", "images", "--device", "cuda"])
     volume.commit()
@@ -371,9 +387,10 @@ def check_embeddings() -> None:
 
 @app.local_entrypoint()
 def run(task: str = "all") -> None:
-    """Run one task (fetch, embed, check) or all three in order."""
+    """Run one task (fetch, pack, embed, check) or all four in order."""
     tasks = {
         "fetch": fetch_data,
+        "pack": pack_images,
         "embed": embed_images,
         "check": check_embeddings,
     }
