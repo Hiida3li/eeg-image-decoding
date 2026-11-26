@@ -83,13 +83,28 @@ modal run -m eegdec.cloud --task fetch     # or one task: fetch, embed, check
   size and SHA-256 match `datasets.lock.yaml`. Archives must also match the
   SHA-256 that OSF lists for them. It ends with `eegdec data verify` over the
   whole data root.
-- **embed** runs `eegdec embed images --device cuda`. The weights are fetched
-  once into `/cache` and checked against their pinned SHA-256.
+- **embed** runs `eegdec embed images --device cuda` with 8 CPU cores beside
+  the GPU. The weights are fetched once into `/cache` and checked against
+  their pinned SHA-256. It prints how long checking the images, getting the
+  weights and building the model took, then a progress line every 256
+  images.
 - **check** prints each embedding table's shape and norms, and how many
   training images have a nearest neighbor of their own concept.
 
 The first run also builds the container image, which takes several minutes
 because of the CUDA libraries; later runs reuse it.
+
+A plain `modal run` stops the app, and cancels its work, when the terminal
+that started it closes, gets Ctrl-C or the computer sleeps. Start long tasks
+detached, one task at a time, so they finish regardless; Modal keeps only the
+task that is running alive, not the ones after it. Follow the log by app ID
+(the `ap-…` part of the "View run at" link):
+
+```bash
+modal run --detach -m eegdec.cloud --task embed
+modal app logs <app-id> -f     # follow the log again from any terminal
+modal app stop <app-id>        # cancel the run
+```
 
 ## Inspecting and cleaning up
 

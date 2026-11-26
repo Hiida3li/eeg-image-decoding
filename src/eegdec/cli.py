@@ -174,13 +174,22 @@ def _embed_images(args: argparse.Namespace) -> int:
     root = _data_root(paths)
     manifest = load_config(args.manifest, Manifest)
     partitions: list[Partition] = args.partition or ["training", "test"]
-    # Every image is checked before the 1.7 GB of weights are loaded.
-    images = {p: embeddings.read_images(root, manifest, p) for p in partitions}
+    # Every image is checked before the 1.7 GB of weights are loaded. Each
+    # part reports its time on stderr, so a slow run shows where it waits.
+    images = {}
+    for partition in partitions:
+        start = time.perf_counter()
+        images[partition] = embeddings.read_images(root, manifest, partition)
+        count = len(images[partition][0])
+        _report(f"checked {count} {partition} images", start)
     teacher = embeddings.CLIP_VIT_L_14
     device = embeddings.pick_device(args.device)
-    encode, preprocess = embeddings.load_teacher(
-        teacher, paths.cache_root / "huggingface", device
-    )
+    start = time.perf_counter()
+    weights = embeddings.fetch_weights(teacher, paths.cache_root / "huggingface")
+    _report("weights ready", start)
+    start = time.perf_counter()
+    encode, preprocess = embeddings.build_encoder(teacher, weights, device)
+    _report(f"model on {device.type}", start)
     out_dir = embeddings.embeddings_dir(paths.cache_root, teacher)
     written = []
     for partition in partitions:
@@ -210,14 +219,26 @@ def _embed_images(args: argparse.Namespace) -> int:
     return 0
 
 
-def _progress(partition: str, total: int, every: int = 1024) -> Callable[[int], None]:
+def _report(what: str, start: float) -> None:
+    """A line on stderr saying what is done and how long it took."""
+    seconds = time.perf_counter() - start
+    print(f"{what} in {seconds:.0f} s", file=sys.stderr, flush=True)
+
+
+def _progress(partition: str, total: int, every: int = 256) -> Callable[[int], None]:
     """A progress line on stderr whenever another `every` images are done."""
+    start = time.perf_counter()
     last = 0
 
     def report(done: int) -> None:
         nonlocal last
         if done // every > last // every or done == total:
-            print(f"{partition}: {done}/{total}", file=sys.stderr, flush=True)
+            seconds = time.perf_counter() - start
+            print(
+                f"{partition}: {done}/{total} after {seconds:.0f} s",
+                file=sys.stderr,
+                flush=True,
+            )
         last = done
 
     return report

@@ -263,6 +263,7 @@ PYTHON = "3.12.16"
 UV = "0.13.7"
 PROJECT = "/root/project"
 VOLUME_MOUNT = "/vol"
+EMBED_CPUS = 8  # cores for the embedding; Modal's default request is 0.125
 # The cache and the runs sit beside the data root, not inside it, so the
 # manifest check of the data root never sees them.
 ENVIRONMENT = {
@@ -319,11 +320,22 @@ def fetch_data() -> None:
         raise RuntimeError("the data root does not match the manifest")
 
 
-@app.function(volumes={VOLUME_MOUNT: volume}, gpu="L4", timeout=3600, memory=16384)
+@app.function(
+    volumes={VOLUME_MOUNT: volume},
+    gpu="L4",
+    cpu=EMBED_CPUS,
+    timeout=3600,
+    memory=16384,
+)
 def embed_images() -> None:
     """Embed both partitions with CLIP ViT-L/14 on the GPU."""
+    import torch
+
     from eegdec.cli import main
 
+    # Building the model and preprocessing the images run on the CPU; let
+    # torch use every requested core for them.
+    torch.set_num_threads(EMBED_CPUS)
     status = main(["embed", "images", "--device", "cuda"])
     volume.commit()
     if status != 0:

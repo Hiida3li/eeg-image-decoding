@@ -5,6 +5,7 @@ A tiny untrained encoder stands in for CLIP, so the tests run offline and fast.
 
 import io
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ from PIL import Image
 from torchvision import transforms
 
 from eegdec import image_embeddings as embeddings
-from eegdec.cli import main
+from eegdec.cli import _progress, main
 from eegdec.data import things_eeg2
 from eegdec.data.manifest import Manifest, build_manifest, write_manifest
 from eegdec.data.things_eeg2 import DataError
@@ -263,7 +264,7 @@ def test_weights_are_checked_before_they_are_loaded(
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
     monkeypatch.setattr(open_clip, "create_model", never)
     with pytest.raises(DataError, match="SHA-256 differs from the pinned"):
-        embeddings.load_teacher(CLIP_VIT_L_14, tmp_path / "hub", CPU)
+        embeddings.fetch_weights(CLIP_VIT_L_14, tmp_path / "hub")
     assert requests == [
         {
             "repo_id": CLIP_VIT_L_14.repo,
@@ -292,14 +293,20 @@ def command_env(
     monkeypatch.setenv("EEGDEC_DATA_ROOT", str(data_root))
     monkeypatch.setenv("EEGDEC_CACHE_ROOT", str(tmp_path / "cache"))
     loads: list[Path] = []
+    weights = tmp_path / "checked.safetensors"
 
-    def tiny_teacher(
-        teacher: embeddings.Teacher, cache_dir: Path, device: torch.device
-    ) -> tuple[embeddings.Encoder, embeddings.Preprocess]:
+    def fetch(teacher: embeddings.Teacher, cache_dir: Path) -> Path:
         loads.append(cache_dir)
+        return weights
+
+    def build(
+        teacher: embeddings.Teacher, path: Path, device: torch.device
+    ) -> tuple[embeddings.Encoder, embeddings.Preprocess]:
+        assert path == weights, "the encoder was built from unchecked weights"
         return TinyEncoder(), tiny_preprocess
 
-    monkeypatch.setattr(embeddings, "load_teacher", tiny_teacher)
+    monkeypatch.setattr(embeddings, "fetch_weights", fetch)
+    monkeypatch.setattr(embeddings, "build_encoder", build)
     return lock, loads
 
 
@@ -319,7 +326,18 @@ def test_the_command_embeds_both_partitions(
     assert lines[0].startswith("training: 6 images, 8 dimensions, ")
     assert lines[1].startswith("test: 2 images, 8 dimensions, ")
     assert lines[2] == f"wrote 4 files to {directory}"
-    assert err.splitlines() == ["training: 6/6", "test: 2/2"]
+    timed = [
+        "checked 6 training images in ",
+        "checked 2 test images in ",
+        "weights ready in ",
+        "model on cpu in ",
+        "training: 6/6 after ",
+        "test: 2/2 after ",
+    ]
+    err_lines = err.splitlines()
+    assert len(err_lines) == len(timed)
+    for line, start in zip(err_lines, timed, strict=True):
+        assert re.fullmatch(re.escape(start) + r"\d+ s", line), line
     folder = data_root / embeddings.image_folder("test")
     expected = embed_images(
         [(folder / image_id).read_bytes() for image_id in TEST_IDS],
@@ -345,3 +363,15 @@ def test_the_command_checks_images_before_loading_the_teacher(
     assert main(["embed", "images", "--manifest", str(lock), "--device", "cpu"]) == 1
     assert loads == []
     assert TEST_IDS[0] in capsys.readouterr().err
+
+
+def test_progress_is_reported_every_256_images_and_at_the_end(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    report = _progress("training", 600)
+    for done in range(64, 600, 64):
+        report(done)
+    report(600)
+    lines = capsys.readouterr().err.splitlines()
+    counts = [line.split(" after ")[0] for line in lines]
+    assert counts == ["training: 256/600", "training: 512/600", "training: 600/600"]

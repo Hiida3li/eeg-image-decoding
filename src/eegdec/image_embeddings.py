@@ -199,15 +199,12 @@ def teacher_preprocess(teacher: Teacher) -> Preprocess:
     return preprocess
 
 
-def load_teacher(
-    teacher: Teacher, cache_dir: Path, device: torch.device
-) -> tuple[Encoder, Preprocess]:
-    """Download the pinned weights once, check them, and build the encoder.
+def fetch_weights(teacher: Teacher, cache_dir: Path) -> Path:
+    """Download the pinned weights once and check them.
 
     The weights are fetched by commit, so the file cannot change under the
-    same name, and their SHA-256 is checked before they are loaded.
+    same name, and their SHA-256 is checked before anything loads them.
     """
-    import open_clip
     from huggingface_hub import hf_hub_download
 
     weights = Path(
@@ -226,6 +223,18 @@ def load_teacher(
                 "delete the file to download it again"
             ]
         )
+    return weights
+
+
+def build_encoder(
+    teacher: Teacher, weights: Path, device: torch.device
+) -> tuple[Encoder, Preprocess]:
+    """The teacher's image encoder on `device`, and its preprocessing.
+
+    `weights` must be a file that `fetch_weights` has checked.
+    """
+    import open_clip
+
     model = open_clip.create_model(
         teacher.model, pretrained=str(weights), require_pretrained=True
     )
