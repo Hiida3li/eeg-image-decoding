@@ -1,4 +1,4 @@
-"""Heavy work on Modal: data download, image embedding and their checks.
+"""Heavy work on Modal: data download, image embedding, checks and training.
 
 Everything runs in Modal containers. A private Modal Volume holds the data
 root, the cache and the runs, laid out exactly as on a local machine, so the
@@ -7,6 +7,7 @@ the repository root:
 
     modal run -m eegdec.cloud                 # fetch, pack, embed, check
     modal run -m eegdec.cloud --task fetch    # one of fetch, pack, embed, check
+    modal run --detach -m eegdec.cloud --task train --subject 1
 
 The data come from OSF, found by file name through OSF's public API. Every
 file is checked against the manifest as it is written, so the Volume holds
@@ -265,6 +266,7 @@ PROJECT = "/root/project"
 VOLUME_MOUNT = "/vol"
 PACK_CPUS = 8  # cores for decoding images; Modal's default request is 0.125
 EMBED_CPUS = 2  # the GPU container only loads arrays and builds the model
+TRAIN_CPUS = 2  # the EEG and the batches live on the GPU
 # The cache and the runs sit beside the data root, not inside it, so the
 # manifest check of the data root never sees them.
 ENVIRONMENT = {
@@ -385,17 +387,64 @@ def check_embeddings() -> None:
     )
 
 
+@app.function(
+    volumes={VOLUME_MOUNT: volume},
+    gpu="L4",
+    cpu=TRAIN_CPUS,
+    timeout=3600,
+    memory=16384,
+)
+def train_contrastive(subject: int, config: str) -> None:
+    """Train a contrastive encoder for one participant on the GPU.
+
+    The Volume is committed after every epoch's checkpoint, so when Modal
+    preempts the container and restarts the call, training resumes from the
+    last finished epoch instead of from the start.
+    """
+    import torch
+
+    from eegdec.cli import main
+
+    torch.set_num_threads(TRAIN_CPUS)
+    status = main(
+        [
+            "train",
+            "contrastive",
+            "--subject",
+            str(subject),
+            "--config",
+            config,
+            "--device",
+            "cuda",
+        ],
+        after_checkpoint=volume.commit,
+    )
+    volume.commit()
+    if status != 0:
+        raise RuntimeError("training failed")
+
+
 @app.local_entrypoint()
-def run(task: str = "all") -> None:
-    """Run one task (fetch, pack, embed, check) or all four in order."""
+def run(
+    task: str = "all", subject: int = 1, config: str = "configs/contrastive/mlp.yaml"
+) -> None:
+    """Run one task (fetch, pack, embed, check, train), or the first four in order.
+
+    train uses --subject and --config, a path inside the repository.
+    """
     tasks = {
         "fetch": fetch_data,
         "pack": pack_images,
         "embed": embed_images,
         "check": check_embeddings,
     }
+    if task == "train":
+        train_contrastive.remote(subject, config)
+        return
     if task != "all" and task not in tasks:
-        raise SystemExit(f"error: --task must be all or one of {', '.join(tasks)}")
+        raise SystemExit(
+            f"error: --task must be all or one of {', '.join([*tasks, 'train'])}"
+        )
     for name, function in tasks.items():
         if task in ("all", name):
             function.remote()
