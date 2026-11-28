@@ -1,25 +1,39 @@
-"""Tests for the contrastive EEG encoder, its loss and retrieval scoring."""
+"""Tests for the contrastive EEG encoder, its loss, scoring and training."""
 
+import json
 import math
+import re
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812 - the usual PyTorch alias
+from pydantic import ValidationError
 from torch import Tensor, nn
 
+from eegdec import cli, contrastive
+from eegdec import image_embeddings as embeddings
+from eegdec.cli import main
+from eegdec.config import ConfigError, load_config
 from eegdec.contrastive import (
     MAX_LOGIT_SCALE,
+    ContrastiveConfig,
     ContrastiveLoss,
     MLPEncoder,
     hold_out_concepts,
     input_statistics,
+    make_optimizer,
     top_k_accuracy,
+    train_contrastive,
     trial_batches,
     validation_accuracy,
 )
+from eegdec.data.things_eeg2 import EEGSplit
 
 CPU = torch.device("cpu")
+REPO_ROOT = Path(__file__).resolve().parents[1]
 # Laid out like the THINGS-EEG2 training partition: 10 images per concept.
 CONCEPTS = [f"{c:05d}_concept{c}" for c in range(1, 31) for _ in range(10)]
 IMAGE_IDS = [f"{concept}/image_{i % 10:02d}.jpg" for i, concept in enumerate(CONCEPTS)]
@@ -245,3 +259,348 @@ def test_validation_scores_averaged_repetitions_against_their_images() -> None:
     shuffled = image_vectors[::-1].copy()
     worse = validation_accuracy(model, eeg, shuffled, draws, device=CPU, ks=(1,))
     assert worse[1] < 0.5
+
+
+SMALL = ContrastiveConfig(
+    seed=0,
+    validation_concepts=5,
+    hidden=32,
+    dropout=0.1,
+    batch_size=16,
+    epochs=12,
+    learning_rate=0.01,
+    weight_decay=0.001,
+)
+
+
+def learnable_split() -> tuple[EEGSplit, np.ndarray[Any, np.dtype[np.float32]]]:
+    """30 concepts x 10 images x 4 repetitions of EEG that encodes the images.
+
+    Each trial is a fixed linear mixture of its image's vector plus noise, so
+    an encoder can learn the mapping and apply it to held-out concepts.
+    """
+    rng = np.random.default_rng(0)
+    vectors = rng.normal(size=(300, 8))
+    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    signal = vectors @ rng.normal(size=(8, 12))
+    eeg = signal[:, None, :] + 0.5 * rng.normal(size=(300, 4, 12))
+    split = EEGSplit(
+        eeg=eeg.reshape(300, 4, 3, 4).astype(np.float32),
+        image_ids=tuple(IMAGE_IDS),
+        concepts=tuple(CONCEPTS),
+        channels=("O1", "Oz", "O2"),
+        times_s=np.arange(4) / 100,
+    )
+    return split, vectors.astype(np.float32)
+
+
+def without_times(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: v for k, v in r.items() if k != "seconds"} for r in history]
+
+
+def test_the_shipped_config_holds_out_200_concepts() -> None:
+    path = REPO_ROOT / "configs" / "contrastive" / "mlp.yaml"
+    config = load_config(path, ContrastiveConfig)
+    assert config.validation_concepts == 200
+    assert config.batch_size == 256
+
+
+@pytest.mark.parametrize(
+    "change", [{"dropout": 1.0}, {"batch_size": 1}, {"learning_rate": 0.0}]
+)
+def test_the_config_rejects_impossible_settings(change: dict[str, float]) -> None:
+    with pytest.raises(ValidationError):
+        ContrastiveConfig.model_validate(SMALL.model_dump() | change)
+
+
+def test_training_learns_and_writes_the_run(tmp_path: Path) -> None:
+    split, vectors = learnable_split()
+    lines: list[str] = []
+    run_dir = tmp_path / "run"
+    result = train_contrastive(
+        split, vectors, SMALL, run_dir=run_dir, device=CPU, log=lines.append
+    )
+    history = result.history
+    assert [r["epoch"] for r in history] == list(range(1, 13))
+    assert history[-1]["train_loss"] < history[0]["train_loss"]
+    # Five held-out concepts: chance is 20% top-1.
+    assert result.best["top1"] >= 0.8
+    assert result.best["top1"] == max(r["top1"] for r in history)
+    assert result.n_fit_images == 250
+    assert len(result.validation_concepts) == 5
+    assert {p.name for p in run_dir.iterdir()} == {"last.pt", "best.pt", "history.json"}
+    report = json.loads((run_dir / "history.json").read_text())
+    assert report["validation"]["n_way"] == 5
+    assert report["validation"]["draws"] == 10
+    assert report["validation"]["chance_top1"] == pytest.approx(0.2)
+    assert report["best"]["epoch"] == result.best["epoch"]
+    assert report["config"] == SMALL.model_dump(mode="json")
+    assert len(lines) == 12
+    pattern = (
+        r"epoch \d+/12: loss \d+\.\d{3}, validation top-1 \d+\.\d%, "
+        r"top-5 \d+\.\d%, temperature \d\.\d{4}, \d+ s"
+    )
+    assert all(re.fullmatch(pattern, line) for line in lines), lines
+
+
+def test_held_out_concepts_never_reach_training(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    split, vectors = learnable_split()
+    trained_rows: set[int] = set()
+    first_batches: list[list[int]] = []
+    real_batches = contrastive.trial_batches
+
+    def recording_batches(
+        rows: np.ndarray[Any, np.dtype[np.intp]],
+        n_repetitions: int,
+        batch_size: int,
+        rng: np.random.Generator,
+    ) -> list[tuple[Any, Any]]:
+        batches = real_batches(rows, n_repetitions, batch_size, rng)
+        first_batches.append(batches[0][0].tolist())
+        for batch_rows, _ in batches:
+            trained_rows.update(batch_rows.tolist())
+        return batches
+
+    monkeypatch.setattr(contrastive, "trial_batches", recording_batches)
+    config = SMALL.model_copy(update={"epochs": 2})
+    train_contrastive(
+        split, vectors, config, run_dir=tmp_path, device=CPU, log=lambda _: None
+    )
+    holdout = hold_out_concepts(IMAGE_IDS, CONCEPTS, n_concepts=5, seed=0)
+    assert trained_rows
+    assert not trained_rows & set(holdout.draws.ravel().tolist())
+    assert first_batches[0] != first_batches[1], "every epoch is shuffled alike"
+    # The standardization, too, comes from the fitting trials only.
+    state = torch.load(tmp_path / "last.pt", weights_only=True)["encoder"]
+    mean, scale = input_statistics(split.eeg[holdout.fit_rows])
+    torch.testing.assert_close(state["mean"], mean)
+    torch.testing.assert_close(state["scale"], scale)
+
+
+def test_the_best_checkpoint_holds_the_best_epochs_encoder(tmp_path: Path) -> None:
+    split, vectors = learnable_split()
+    config = SMALL.model_copy(update={"epochs": 6})
+    result = train_contrastive(
+        split, vectors, config, run_dir=tmp_path, device=CPU, log=lambda _: None
+    )
+    state = torch.load(tmp_path / "best.pt", weights_only=True)
+    assert state["record"] == result.best
+    restored = MLPEncoder(
+        torch.zeros(3, 4), torch.ones(3, 4), hidden=32, dim=8, dropout=0.1
+    )
+    restored.load_state_dict(state["encoder"])
+    holdout = hold_out_concepts(IMAGE_IDS, CONCEPTS, n_concepts=5, seed=0)
+    scores = validation_accuracy(
+        restored, split.eeg, vectors, holdout.draws, device=CPU
+    )
+    assert scores[1] == pytest.approx(result.best["top1"])
+
+
+class PreemptedError(Exception):
+    """Stands in for a preemption."""
+
+
+def test_a_resumed_run_follows_the_uninterrupted_one(tmp_path: Path) -> None:
+    split, vectors = learnable_split()
+    config = SMALL.model_copy(update={"epochs": 4})
+    straight = train_contrastive(
+        split, vectors, config, run_dir=tmp_path / "a", device=CPU, log=lambda _: None
+    )
+    finished = 0
+
+    def stop_after_two() -> None:
+        nonlocal finished
+        finished += 1
+        # The hook runs once this epoch's checkpoint and history are on disk.
+        saved = torch.load(tmp_path / "b" / "last.pt", weights_only=True)
+        assert len(saved["history"]) == finished
+        report = json.loads((tmp_path / "b" / "history.json").read_text())
+        assert len(report["epochs"]) == finished
+        if finished == 2:
+            raise PreemptedError
+
+    with pytest.raises(PreemptedError):
+        train_contrastive(
+            split,
+            vectors,
+            config,
+            run_dir=tmp_path / "b",
+            device=CPU,
+            log=lambda _: None,
+            after_checkpoint=stop_after_two,
+        )
+    lines: list[str] = []
+    resumed = train_contrastive(
+        split, vectors, config, run_dir=tmp_path / "b", device=CPU, log=lines.append
+    )
+    assert lines[0] == "resuming after epoch 2 of 4"
+    assert len(lines) == 3
+    assert without_times(resumed.history) == without_times(straight.history)
+    a = torch.load(tmp_path / "a" / "last.pt", weights_only=True)["encoder"]
+    b = torch.load(tmp_path / "b" / "last.pt", weights_only=True)["encoder"]
+    for name, tensor in a.items():
+        torch.testing.assert_close(b[name], tensor, rtol=0, atol=0)
+
+
+def test_a_finished_run_is_not_trained_again(tmp_path: Path) -> None:
+    split, vectors = learnable_split()
+    config = SMALL.model_copy(update={"epochs": 2})
+    first = train_contrastive(
+        split, vectors, config, run_dir=tmp_path, device=CPU, log=lambda _: None
+    )
+    lines: list[str] = []
+    again = train_contrastive(
+        split, vectors, config, run_dir=tmp_path, device=CPU, log=lines.append
+    )
+    assert lines == ["resuming after epoch 2 of 2"]
+    assert again.history == first.history
+    assert again.best == first.best
+
+
+def test_training_keeps_the_temperature_within_clips_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    split, vectors = learnable_split()
+
+    class TooSharp(ContrastiveLoss):
+        def __init__(self) -> None:
+            super().__init__(initial_temperature=0.001)
+
+    monkeypatch.setattr(contrastive, "ContrastiveLoss", TooSharp)
+    config = SMALL.model_copy(update={"epochs": 1})
+    result = train_contrastive(
+        split, vectors, config, run_dir=tmp_path, device=CPU, log=lambda _: None
+    )
+    # A scale of 1000 is clamped to CLIP's 100 after every update; unclamped,
+    # a few updates would leave the temperature near its start of 0.001.
+    temperature = result.history[0]["temperature"]
+    assert 0.01 - 1e-6 <= temperature <= 1.0
+
+
+def test_the_best_epoch_is_the_first_with_the_highest_top_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    split, vectors = learnable_split()
+    scripted = iter([0.2, 0.6, 0.4, 0.6])
+
+    def scripted_scores(*args: Any, **kwargs: Any) -> dict[int, float]:
+        top1 = next(scripted)
+        return {1: top1, 5: min(1.0, 2 * top1)}
+
+    monkeypatch.setattr(contrastive, "validation_accuracy", scripted_scores)
+    config = SMALL.model_copy(update={"epochs": 4})
+    result = train_contrastive(
+        split, vectors, config, run_dir=tmp_path, device=CPU, log=lambda _: None
+    )
+    assert result.best["epoch"] == 2
+    best = torch.load(tmp_path / "best.pt", weights_only=True)
+    assert best["record"]["epoch"] == 2
+    report = json.loads((tmp_path / "history.json").read_text())
+    assert report["best"]["epoch"] == 2
+    assert [r["top1"] for r in report["epochs"]] == [0.2, 0.6, 0.4, 0.6]
+
+
+def test_a_run_folder_with_other_settings_is_refused(tmp_path: Path) -> None:
+    split, vectors = learnable_split()
+    config = SMALL.model_copy(update={"epochs": 1})
+    train_contrastive(
+        split, vectors, config, run_dir=tmp_path, device=CPU, log=lambda _: None
+    )
+    changed = config.model_copy(update={"hidden": 16})
+    with pytest.raises(ConfigError, match="holds a run with other settings"):
+        train_contrastive(
+            split, vectors, changed, run_dir=tmp_path, device=CPU, log=lambda _: None
+        )
+
+
+def test_training_needs_a_vector_for_every_image(tmp_path: Path) -> None:
+    split, vectors = learnable_split()
+    with pytest.raises(ValueError, match="299 image vectors for 300 images"):
+        train_contrastive(
+            split, vectors[:-1], SMALL, run_dir=tmp_path, device=CPU, log=print
+        )
+
+
+def test_weight_decay_spares_biases_and_the_temperature() -> None:
+    model = encoder()
+    loss = ContrastiveLoss()
+    config = SMALL.model_copy(update={"weight_decay": 0.05})
+    decayed, spared = make_optimizer(model, loss, config).param_groups
+    assert decayed["weight_decay"] == 0.05
+    assert spared["weight_decay"] == 0.0
+    assert {id(p) for p in decayed["params"]} == {
+        id(model.layers[1].weight),
+        id(model.layers[4].weight),
+    }
+    assert id(loss.log_scale) in {id(p) for p in spared["params"]}
+    assert len(spared["params"]) == 3
+
+
+def test_the_command_trains_a_participant_and_reports_the_best_epoch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    split, vectors = learnable_split()
+    requests: list[dict[str, Any]] = []
+
+    def fake_loader(**kwargs: Any) -> EEGSplit:
+        requests.append(kwargs)
+        return split
+
+    def fake_embeddings(
+        cache_root: Path,
+        teacher: embeddings.Teacher,
+        partition: str,
+        image_ids: tuple[str, ...],
+    ) -> np.ndarray[Any, np.dtype[np.float32]]:
+        assert partition == "training"
+        assert tuple(image_ids) == split.image_ids
+        return vectors
+
+    (tmp_path / "data").mkdir()
+    config = tmp_path / "small.yaml"
+    settings = SMALL.model_copy(update={"epochs": 3}).model_dump(mode="json")
+    config.write_text(json.dumps(settings), encoding="utf-8")
+    manifest = tmp_path / "datasets.lock.yaml"
+    manifest.write_text("files: []\n", encoding="utf-8")
+    monkeypatch.setenv("EEGDEC_DATA_ROOT", str(tmp_path / "data"))
+    monkeypatch.setenv("EEGDEC_RUNS_ROOT", str(tmp_path / "runs"))
+    monkeypatch.setattr(cli, "load_things_eeg2", fake_loader)
+    monkeypatch.setattr(embeddings, "load_embeddings", fake_embeddings)
+    checkpoints: list[int] = []
+    status = main(
+        [
+            "train",
+            "contrastive",
+            "--subject",
+            "1",
+            "--config",
+            str(config),
+            "--device",
+            "cpu",
+            "--data-config",
+            str(REPO_ROOT / "configs" / "data" / "things_eeg2.yaml"),
+            "--manifest",
+            str(manifest),
+        ],
+        after_checkpoint=lambda: checkpoints.append(1),
+    )
+    assert status == 0
+    assert [(r["subject"], r["partition"]) for r in requests] == [(1, "training")]
+    assert len(checkpoints) == 3
+    out, err = capsys.readouterr()
+    run_dir = tmp_path / "runs" / "contrastive" / "small" / "sub-01"
+    lines = out.splitlines()
+    assert re.fullmatch(
+        r"sub-01: best epoch [123] of 3, 5-way validation top-1 \d+\.\d% and "
+        r"top-5 \d+\.\d% \(chance 20\.0% and 100\.0%\)",
+        lines[0],
+    )
+    assert lines[1:] == [f"wrote the run to {run_dir}"]
+    assert (run_dir / "best.pt").is_file()
+    assert err.splitlines()[0].startswith(
+        "loaded the training EEG of sub-01 and its image embeddings in "
+    )

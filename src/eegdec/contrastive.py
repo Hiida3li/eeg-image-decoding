@@ -10,19 +10,31 @@ The test partition shows 200 concepts that never occur in training, so the
 decoder must generalize to unseen concepts. Validation therefore holds out
 whole concepts of the training partition and scores retrieval the way the test
 does: 200-way, one image per concept, from EEG averaged over repetitions.
+
+Training saves a checkpoint after every epoch and resumes from it, so a run
+that is stopped or preempted loses at most one epoch. Each epoch draws its
+shuffling and dropout from its own seed, so a resumed run follows the same
+path as one that was never interrupted.
 """
 
+import json
 import math
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 import torch
 import torch.nn.functional as F  # noqa: N812 - the usual PyTorch alias
+from pydantic import Field
 from torch import Tensor, nn
 
+from eegdec.config import ConfigError, FrozenConfig
 from eegdec.data.splits import hash_key, select
+from eegdec.data.things_eeg2 import EEGSplit
 
 FloatArray = npt.NDArray[np.float32]
 IndexArray = npt.NDArray[np.intp]
@@ -255,3 +267,206 @@ def validation_accuracy(
                 totals[k] += accuracy
     encoder.train(was_training)
     return {k: total / len(draws) for k, total in totals.items()}
+
+
+class ContrastiveConfig(FrozenConfig):
+    """Encoder size, optimizer and the concepts held out for validation."""
+
+    seed: int
+    validation_concepts: int = Field(ge=2)
+    hidden: int = Field(ge=1)
+    dropout: float = Field(ge=0, lt=1)
+    batch_size: int = Field(ge=2)
+    epochs: int = Field(ge=1)
+    learning_rate: float = Field(gt=0)
+    weight_decay: float = Field(ge=0)
+
+
+@dataclass(frozen=True)
+class TrainingResult:
+    """The epoch records of a run and the best of them by validation top-1."""
+
+    history: list[dict[str, Any]]
+    best: dict[str, Any]
+    validation_concepts: tuple[str, ...]
+    n_fit_images: int
+
+
+def make_optimizer(
+    encoder: nn.Module, loss: ContrastiveLoss, config: ContrastiveConfig
+) -> torch.optim.AdamW:
+    """AdamW with weight decay on the weight matrices only.
+
+    Biases and the temperature are not decayed, as in CLIP's training
+    (OpenCLIP excludes biases, gains and the logit scale).
+    """
+    matrices = [p for p in encoder.parameters() if p.ndim >= 2]
+    others = [p for p in encoder.parameters() if p.ndim < 2]
+    return torch.optim.AdamW(
+        [
+            {"params": matrices, "weight_decay": config.weight_decay},
+            {"params": [*others, *loss.parameters()], "weight_decay": 0.0},
+        ],
+        lr=config.learning_rate,
+    )
+
+
+def train_contrastive(
+    split: EEGSplit,
+    image_vectors: FloatArray,
+    config: ContrastiveConfig,
+    *,
+    run_dir: Path,
+    device: torch.device,
+    log: Callable[[str], None],
+    after_checkpoint: Callable[[], None] | None = None,
+) -> TrainingResult:
+    """Train an MLP encoder on one participant's training partition.
+
+    `image_vectors` holds the unit CLIP vector of every row of `split`. The
+    run folder receives `last.pt` (everything needed to resume), `best.pt`
+    (the encoder of the best epoch by validation top-1) and `history.json`.
+    `after_checkpoint` runs once both are written, for example to commit a
+    Modal Volume. A folder that already holds a run with the same settings is
+    resumed; one with other settings is an error.
+    """
+    if len(image_vectors) != len(split.image_ids):
+        raise ValueError(
+            f"{len(image_vectors)} image vectors for {len(split.image_ids)} images"
+        )
+    holdout = hold_out_concepts(
+        split.image_ids,
+        split.concepts,
+        n_concepts=config.validation_concepts,
+        seed=config.seed,
+    )
+    mean, scale = input_statistics(split.eeg[holdout.fit_rows])
+    torch.manual_seed(config.seed)
+    encoder = MLPEncoder(
+        mean,
+        scale,
+        hidden=config.hidden,
+        dim=image_vectors.shape[1],
+        dropout=config.dropout,
+    ).to(device)
+    loss = ContrastiveLoss().to(device)
+    optimizer = make_optimizer(encoder, loss, config)
+    settings = config.model_dump(mode="json")
+    history: list[dict[str, Any]] = []
+    best: dict[str, Any] | None = None
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    last_path = run_dir / "last.pt"
+    if last_path.is_file():
+        state = torch.load(last_path, map_location=device, weights_only=True)
+        if state["config"] != settings:
+            raise ConfigError(
+                [
+                    f"error: {run_dir} holds a run with other settings; delete it "
+                    "or give the changed config a new name"
+                ]
+            )
+        encoder.load_state_dict(state["encoder"])
+        loss.load_state_dict(state["loss"])
+        optimizer.load_state_dict(state["optimizer"])
+        history = state["history"]
+        best = state["best"]
+        log(f"resuming after epoch {len(history)} of {config.epochs}")
+
+    eeg = torch.from_numpy(split.eeg).to(device)
+    targets = torch.from_numpy(image_vectors).to(device)
+    n_repetitions = split.eeg.shape[1]
+    for epoch in range(len(history), config.epochs):
+        started = time.perf_counter()
+        rng = np.random.default_rng([config.seed, epoch])
+        torch.manual_seed(int(rng.integers(2**62)))
+        encoder.train()
+        losses = []
+        for rows, repetitions in trial_batches(
+            holdout.fit_rows, n_repetitions, config.batch_size, rng
+        ):
+            row_index = torch.from_numpy(rows).to(device)
+            repetition_index = torch.from_numpy(repetitions).to(device)
+            value = loss(encoder(eeg[row_index, repetition_index]), targets[row_index])
+            optimizer.zero_grad(set_to_none=True)
+            value.backward()
+            optimizer.step()
+            loss.clamp_()
+            losses.append(value.detach())
+        scores = validation_accuracy(
+            encoder, split.eeg, image_vectors, holdout.draws, device=device
+        )
+        record = {
+            "epoch": epoch + 1,
+            "train_loss": float(torch.stack(losses).mean()),
+            "top1": scores[1],
+            "top5": scores[5],
+            "temperature": loss.temperature(),
+            "seconds": time.perf_counter() - started,
+        }
+        history.append(record)
+        if best is None or record["top1"] > best["top1"]:
+            best = record
+            _save(
+                {"encoder": encoder.state_dict(), "record": record, "config": settings},
+                run_dir / "best.pt",
+            )
+        _save(
+            {
+                "encoder": encoder.state_dict(),
+                "loss": loss.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "history": history,
+                "best": best,
+                "config": settings,
+            },
+            last_path,
+        )
+        _write_history(run_dir, settings, holdout, history, best)
+        if after_checkpoint is not None:
+            after_checkpoint()
+        log(
+            f"epoch {epoch + 1}/{config.epochs}: loss {record['train_loss']:.3f}, "
+            f"validation top-1 {record['top1']:.1%}, top-5 {record['top5']:.1%}, "
+            f"temperature {record['temperature']:.4f}, {record['seconds']:.0f} s"
+        )
+    assert best is not None
+    return TrainingResult(
+        history=history,
+        best=best,
+        validation_concepts=holdout.concepts,
+        n_fit_images=len(holdout.fit_rows),
+    )
+
+
+def _save(state: dict[str, Any], path: Path) -> None:
+    """Write a checkpoint whole or not at all."""
+    partial = path.with_suffix(".partial")
+    torch.save(state, partial)
+    partial.replace(path)
+
+
+def _write_history(
+    run_dir: Path,
+    settings: dict[str, Any],
+    holdout: ConceptHoldout,
+    history: list[dict[str, Any]],
+    best: dict[str, Any],
+) -> None:
+    n_way = len(holdout.concepts)
+    report = {
+        "config": settings,
+        "validation": {
+            "n_way": n_way,
+            "draws": len(holdout.draws),
+            "chance_top1": 1 / n_way,
+            "chance_top5": 5 / n_way,
+            "concepts": list(holdout.concepts),
+        },
+        "n_fit_images": len(holdout.fit_rows),
+        "best": best,
+        "epochs": history,
+    }
+    (run_dir / "history.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )

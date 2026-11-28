@@ -23,13 +23,23 @@ from eegdec.data.things_eeg2 import Partition, load_things_eeg2
 
 DEFAULT_MANIFEST = Path("datasets.lock.yaml")
 DEFAULT_DATA_CONFIG = Path("configs/data/things_eeg2.yaml")
+DEFAULT_CONTRASTIVE_CONFIG = Path("configs/contrastive/mlp.yaml")
 
 Handler = Callable[[argparse.Namespace], int]
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run the command line and return the exit status."""
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    after_checkpoint: Callable[[], None] | None = None,
+) -> int:
+    """Run the command line and return the exit status.
+
+    `after_checkpoint` runs after every checkpoint that training writes; the
+    Modal app passes a Volume commit, so a preempted run can resume.
+    """
     args = _parser().parse_args(argv)
+    args.after_checkpoint = after_checkpoint
     handler: Handler = args.handler
     try:
         return handler(args)
@@ -92,6 +102,34 @@ def _parser() -> argparse.ArgumentParser:
     )
     images.add_argument("--batch-size", type=int, default=64)
     images.set_defaults(handler=_embed_images)
+
+    train = commands.add_parser("train", help="train decoders")
+    train_commands = train.add_subparsers(required=True, metavar="model")
+    contrastive = train_commands.add_parser(
+        "contrastive",
+        help="an EEG encoder trained against the CLIP image embeddings",
+    )
+    contrastive.add_argument("--subject", type=int, required=True)
+    contrastive.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONTRASTIVE_CONFIG,
+        help=f"training config (default: {DEFAULT_CONTRASTIVE_CONFIG})",
+    )
+    contrastive.add_argument(
+        "--device",
+        choices=["auto", "mps", "cuda", "cpu"],
+        default="auto",
+        help="device for training (default: auto)",
+    )
+    contrastive.add_argument(
+        "--data-config",
+        type=Path,
+        default=DEFAULT_DATA_CONFIG,
+        help=f"data config (default: {DEFAULT_DATA_CONFIG})",
+    )
+    _add_manifest_option(contrastive)
+    contrastive.set_defaults(handler=_train_contrastive)
     return parser
 
 
@@ -277,6 +315,54 @@ def _embed_images(args: argparse.Namespace) -> int:
         )
     print(f"wrote {len(written)} files to {out_dir}")
     return 0
+
+
+def _train_contrastive(args: argparse.Namespace) -> int:
+    # Imported here so the other commands start without loading torch.
+    from eegdec import contrastive
+    from eegdec import image_embeddings as embeddings
+
+    paths = PathsConfig.from_env()
+    config = load_config(args.config, contrastive.ContrastiveConfig)
+    data_config = load_config(args.data_config, ThingsEEG2Config)
+    manifest = load_config(args.manifest, Manifest)
+    subject = f"sub-{args.subject:02d}"
+    start = time.perf_counter()
+    split = load_things_eeg2(
+        subject=args.subject,
+        partition="training",
+        config=data_config,
+        data_root=_data_root(paths),
+        manifest=manifest,
+    )
+    image_vectors = embeddings.load_embeddings(
+        paths.cache_root, embeddings.CLIP_VIT_L_14, "training", split.image_ids
+    )
+    _report(f"loaded the training EEG of {subject} and its image embeddings", start)
+    device = embeddings.pick_device(args.device)
+    run_dir = paths.runs_root / "contrastive" / args.config.stem / subject
+    result = contrastive.train_contrastive(
+        split,
+        image_vectors,
+        config,
+        run_dir=run_dir,
+        device=device,
+        log=_log,
+        after_checkpoint=args.after_checkpoint,
+    )
+    best = result.best
+    n_way = len(result.validation_concepts)
+    print(
+        f"{subject}: best epoch {best['epoch']} of {config.epochs}, "
+        f"{n_way}-way validation top-1 {best['top1']:.1%} and top-5 "
+        f"{best['top5']:.1%} (chance {1 / n_way:.1%} and {5 / n_way:.1%})"
+    )
+    print(f"wrote the run to {run_dir}")
+    return 0
+
+
+def _log(line: str) -> None:
+    print(line, file=sys.stderr, flush=True)
 
 
 def _report(what: str, start: float) -> None:

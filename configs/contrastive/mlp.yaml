@@ -1,0 +1,18 @@
+# A first contrastive decoder (eegdec.contrastive): one hidden layer from a
+# single EEG trial to CLIP ViT-L/14's image space, trained with CLIP's
+# symmetric InfoNCE loss. Test images are never read.
+seed: 0
+# Whole training concepts held out for validation: 200, so every draw is a
+# 200-way retrieval like the test. The other 1,454 concepts are for fitting.
+validation_concepts: 200
+# 17 channels x 100 time points in, 1,024 hidden units, 768 dimensions out.
+hidden: 1024
+dropout: 0.5
+# 256 trials per update: 255 wrong images for every right one.
+batch_size: 256
+# The epoch with the best validation top-1 is kept, so a generous count costs
+# only GPU time, not accuracy.
+epochs: 50
+# AdamW; the weight decay applies to the weight matrices only.
+learning_rate: 0.0003
+weight_decay: 0.01
