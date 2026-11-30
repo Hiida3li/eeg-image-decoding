@@ -1,0 +1,14 @@
+# A control for configs/contrastive/mlp.yaml: the same settings, but every
+# fitting image's EEG is trained against another image's CLIP vector. Nothing
+# true about images can be learned, so validation, scored against the real
+# vectors, should fall to chance (0.5% top-1 among 200 concepts). A result
+# well above chance would mean the validation leaks.
+seed: 0
+validation_concepts: 200
+hidden: 1024
+dropout: 0.5
+batch_size: 256
+epochs: 50
+learning_rate: 0.0003
+weight_decay: 0.01
+shuffle_targets: true
