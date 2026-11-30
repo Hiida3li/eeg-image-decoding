@@ -280,6 +280,8 @@ class ContrastiveConfig(FrozenConfig):
     epochs: int = Field(ge=1)
     learning_rate: float = Field(gt=0)
     weight_decay: float = Field(ge=0)
+    # A control: train every fitting image against another image's vector.
+    shuffle_targets: bool = False
 
 
 @dataclass(frozen=True)
@@ -290,6 +292,23 @@ class TrainingResult:
     best: dict[str, Any]
     validation_concepts: tuple[str, ...]
     n_fit_images: int
+
+
+def shuffle_fit_targets(
+    image_vectors: FloatArray, fit_rows: IndexArray, seed: int
+) -> FloatArray:
+    """The vectors with the fitting rows' vectors permuted among themselves.
+
+    The EEG of a fitting image is then paired with another image's vector, the
+    same one for all its repetitions, so an encoder can still memorize the
+    pairs but can learn nothing true about images. Its validation, scored
+    against the real vectors, should fall to chance; if it does not, the
+    validation leaks. Rows outside `fit_rows` keep their own vectors.
+    """
+    shuffled = image_vectors.copy()
+    rng = np.random.default_rng([seed, 1])
+    shuffled[fit_rows] = image_vectors[rng.permutation(fit_rows)]
+    return shuffled
 
 
 def make_optimizer(
@@ -351,7 +370,9 @@ def train_contrastive(
     ).to(device)
     loss = ContrastiveLoss().to(device)
     optimizer = make_optimizer(encoder, loss, config)
-    settings = config.model_dump(mode="json")
+    # Settings left at their defaults are not recorded, so a run written
+    # before a setting existed still resumes.
+    settings = config.model_dump(mode="json", exclude_defaults=True)
     history: list[dict[str, Any]] = []
     best: dict[str, Any] | None = None
 
@@ -373,8 +394,11 @@ def train_contrastive(
         best = state["best"]
         log(f"resuming after epoch {len(history)} of {config.epochs}")
 
+    fit_vectors = image_vectors
+    if config.shuffle_targets:
+        fit_vectors = shuffle_fit_targets(image_vectors, holdout.fit_rows, config.seed)
     eeg = torch.from_numpy(split.eeg).to(device)
-    targets = torch.from_numpy(image_vectors).to(device)
+    targets = torch.from_numpy(fit_vectors).to(device)
     n_repetitions = split.eeg.shape[1]
     for epoch in range(len(history), config.epochs):
         started = time.perf_counter()

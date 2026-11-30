@@ -25,6 +25,7 @@ from eegdec.contrastive import (
     hold_out_concepts,
     input_statistics,
     make_optimizer,
+    shuffle_fit_targets,
     top_k_accuracy,
     train_contrastive,
     trial_batches,
@@ -334,7 +335,8 @@ def test_training_learns_and_writes_the_run(tmp_path: Path) -> None:
     assert report["validation"]["draws"] == 10
     assert report["validation"]["chance_top1"] == pytest.approx(0.2)
     assert report["best"]["epoch"] == result.best["epoch"]
-    assert report["config"] == SMALL.model_dump(mode="json")
+    assert report["config"] == SMALL.model_dump(mode="json", exclude_defaults=True)
+    assert "shuffle_targets" not in report["config"]
     assert len(lines) == 12
     pattern = (
         r"epoch \d+/12: loss \d+\.\d{3}, validation top-1 \d+\.\d%, "
@@ -512,6 +514,47 @@ def test_a_run_folder_with_other_settings_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="holds a run with other settings"):
         train_contrastive(
             split, vectors, changed, run_dir=tmp_path, device=CPU, log=lambda _: None
+        )
+
+
+def test_the_control_permutes_only_the_fitting_vectors() -> None:
+    vectors = np.arange(300 * 8, dtype=np.float32).reshape(300, 8)
+    holdout = hold_out_concepts(IMAGE_IDS, CONCEPTS, n_concepts=5, seed=0)
+    fit = holdout.fit_rows
+    shuffled = shuffle_fit_targets(vectors, fit, seed=0)
+    held = holdout.draws.ravel()
+    np.testing.assert_array_equal(shuffled[held], vectors[held])
+    # The fitting rows hold the same vectors, nearly all in other rows.
+    assert sorted(map(tuple, shuffled[fit])) == sorted(map(tuple, vectors[fit]))
+    moved = (shuffled[fit] != vectors[fit]).any(axis=1).mean()
+    assert moved > 0.95
+    np.testing.assert_array_equal(shuffle_fit_targets(vectors, fit, seed=0), shuffled)
+    assert not np.array_equal(shuffle_fit_targets(vectors, fit, seed=1), shuffled)
+
+
+def test_a_shuffled_control_falls_to_chance(tmp_path: Path) -> None:
+    split, vectors = learnable_split()
+    control = SMALL.model_copy(
+        update={"shuffle_targets": True, "validation_concepts": 10}
+    )
+    result = train_contrastive(
+        split, vectors, control, run_dir=tmp_path / "control", device=CPU, log=print
+    )
+    # Chance is 10% among ten concepts; with the real pairs, the same settings
+    # average over 95% across epochs.
+    mean_top1 = float(np.mean([r["top1"] for r in result.history]))
+    assert mean_top1 < 0.2
+    report = json.loads((tmp_path / "control" / "history.json").read_text())
+    assert report["config"]["shuffle_targets"] is True
+    # A run folder of the real pairs cannot be resumed as the control.
+    real = SMALL.model_copy(update={"epochs": 1})
+    train_contrastive(
+        split, vectors, real, run_dir=tmp_path / "real", device=CPU, log=print
+    )
+    as_control = real.model_copy(update={"shuffle_targets": True})
+    with pytest.raises(ConfigError, match="holds a run with other settings"):
+        train_contrastive(
+            split, vectors, as_control, run_dir=tmp_path / "real", device=CPU, log=print
         )
 
 
