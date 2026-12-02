@@ -1,5 +1,6 @@
 """Tests for the contrastive EEG encoder, its loss, scoring and training."""
 
+import hashlib
 import json
 import math
 import re
@@ -22,9 +23,11 @@ from eegdec.contrastive import (
     ContrastiveConfig,
     ContrastiveLoss,
     MLPEncoder,
+    evaluate_run,
     hold_out_concepts,
     input_statistics,
     make_optimizer,
+    retrieval_accuracy,
     shuffle_fit_targets,
     top_k_accuracy,
     train_contrastive,
@@ -646,4 +649,203 @@ def test_the_command_trains_a_participant_and_reports_the_best_epoch(
     assert (run_dir / "best.pt").is_file()
     assert err.splitlines()[0].startswith(
         "loaded the training EEG of sub-01 and its image embeddings in "
+    )
+
+
+class OnlyWhenEvaluating(Flatten):
+    """Flatten when evaluating; in training mode every trial gives one vector."""
+
+    def forward(self, eeg: Tensor) -> Tensor:
+        """The flattened trials, or one shared vector in training mode."""
+        if self.training:
+            return unit(torch.ones(len(eeg), eeg[0].numel()))
+        return super().forward(eeg)
+
+
+def test_retrieval_averages_every_repetition_in_evaluation_mode() -> None:
+    rng = np.random.default_rng(0)
+    signal = rng.normal(size=(12, 2, 3)).astype(np.float32)
+    first, second = rng.normal(size=(2, 12, 1, 2, 3)).astype(np.float32) * 10
+    # Noise that cancels only in the average of all three repetitions.
+    noise = np.concatenate([first, second, -(first + second)], axis=1)
+    eeg = signal[:, None] + noise
+    image_vectors = unit(torch.from_numpy(signal).flatten(1)).numpy()
+    model = OnlyWhenEvaluating()
+    scores = retrieval_accuracy(model, eeg, image_vectors, device=CPU)
+    assert scores == {1: 1.0, 5: 1.0}
+    assert model.training, "retrieval left the encoder in evaluation mode"
+
+
+def test_retrieval_ranks_every_image_of_the_partition() -> None:
+    rng = np.random.default_rng(1)
+    signal = rng.normal(size=(6, 2, 3)).astype(np.float32)
+    # Images i and i + 6 are the same, so each meets a tie it cannot win.
+    eeg = np.concatenate([signal, signal])[:, None].repeat(2, axis=1)
+    image_vectors = unit(torch.from_numpy(eeg[:, 0]).flatten(1)).numpy()
+    scores = retrieval_accuracy(Flatten(), eeg, image_vectors, device=CPU)
+    assert scores == {1: 0.0, 5: 1.0}
+
+
+def held_out_partition(
+    split: EEGSplit, config: ContrastiveConfig
+) -> tuple[EEGSplit, np.ndarray[Any, np.dtype[np.intp]]]:
+    """One image of each held-out concept, laid out like the test partition."""
+    holdout = hold_out_concepts(
+        split.image_ids,
+        split.concepts,
+        n_concepts=config.validation_concepts,
+        seed=config.seed,
+    )
+    rows = holdout.draws[0]
+    partition = EEGSplit(
+        eeg=split.eeg[rows],
+        image_ids=tuple(split.image_ids[row] for row in rows),
+        concepts=tuple(split.concepts[row] for row in rows),
+        channels=split.channels,
+        times_s=split.times_s,
+    )
+    return partition, rows
+
+
+def test_evaluation_scores_the_best_encoder_and_writes_the_report(
+    tmp_path: Path,
+) -> None:
+    split, vectors = learnable_split()
+    run_dir = tmp_path / "run"
+    result = train_contrastive(
+        split, vectors, SMALL, run_dir=run_dir, device=CPU, log=lambda _: None
+    )
+    # Scoring must never touch the last epoch's encoder.
+    (run_dir / "last.pt").write_bytes(b"not a checkpoint")
+    test_split, rows = held_out_partition(split, SMALL)
+    report = evaluate_run(run_dir, test_split, vectors[rows], SMALL, device=CPU)
+
+    best = torch.load(run_dir / "best.pt", weights_only=True)
+    restored = MLPEncoder(
+        torch.zeros(3, 4), torch.ones(3, 4), hidden=32, dim=8, dropout=0.1
+    )
+    restored.load_state_dict(best["encoder"])
+    expected = validation_accuracy(restored, split.eeg, vectors, rows[None], device=CPU)
+    assert expected[1] >= 0.6, "the trained encoder should beat 20% chance"
+    assert report["test"] == {
+        "n_way": 5,
+        "repetitions_averaged": 4,
+        "top1": expected[1],
+        "top5": expected[5],
+        "chance_top1": 0.2,
+        "chance_top5": 1.0,
+    }
+    checkpoint = report["checkpoint"]
+    assert checkpoint["epoch"] == result.best["epoch"]
+    assert checkpoint["validation_top1"] == result.best["top1"]
+    digest = hashlib.sha256((run_dir / "best.pt").read_bytes()).hexdigest()
+    assert checkpoint["sha256"] == digest
+    assert report["config"] == SMALL.model_dump(mode="json", exclude_defaults=True)
+    assert json.loads((run_dir / "test.json").read_text()) == report
+
+
+def test_evaluation_refuses_runs_it_cannot_trust(tmp_path: Path) -> None:
+    split, vectors = learnable_split()
+    config = SMALL.model_copy(update={"epochs": 3})
+    test_split, rows = held_out_partition(split, config)
+    run_dir = tmp_path / "run"
+
+    def evaluate(settings: ContrastiveConfig) -> dict[str, Any]:
+        return evaluate_run(run_dir, test_split, vectors[rows], settings, device=CPU)
+
+    with pytest.raises(ConfigError, match="no trained run"):
+        evaluate(config)
+
+    def stop_after_one() -> None:
+        raise PreemptedError
+
+    with pytest.raises(PreemptedError):
+        train_contrastive(
+            split,
+            vectors,
+            config,
+            run_dir=run_dir,
+            device=CPU,
+            log=lambda _: None,
+            after_checkpoint=stop_after_one,
+        )
+    with pytest.raises(ConfigError, match="stopped after epoch 1 of 3"):
+        evaluate(config)
+    train_contrastive(
+        split, vectors, config, run_dir=run_dir, device=CPU, log=lambda _: None
+    )
+    changed = config.model_copy(update={"learning_rate": 0.02})
+    with pytest.raises(ConfigError, match="holds a run with other settings"):
+        evaluate(changed)
+    assert not (run_dir / "test.json").exists()
+    assert evaluate(config)["test"]["n_way"] == 5
+
+
+def test_the_command_scores_a_participants_test_partition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    split, vectors = learnable_split()
+    config = SMALL.model_copy(update={"epochs": 3})
+    test_split, rows = held_out_partition(split, config)
+    test_vectors: np.ndarray[Any, np.dtype[np.float32]] = vectors[rows]
+    run_dir = tmp_path / "runs" / "contrastive" / "small" / "sub-08"
+    train_contrastive(
+        split, vectors, config, run_dir=run_dir, device=CPU, log=lambda _: None
+    )
+    requests: list[dict[str, Any]] = []
+
+    def fake_loader(**kwargs: Any) -> EEGSplit:
+        requests.append(kwargs)
+        return test_split
+
+    def fake_embeddings(
+        cache_root: Path,
+        teacher: embeddings.Teacher,
+        partition: str,
+        image_ids: tuple[str, ...],
+    ) -> np.ndarray[Any, np.dtype[np.float32]]:
+        assert partition == "test"
+        assert tuple(image_ids) == test_split.image_ids
+        return test_vectors
+
+    (tmp_path / "data").mkdir()
+    config_path = tmp_path / "small.yaml"
+    config_path.write_text(json.dumps(config.model_dump(mode="json")), encoding="utf-8")
+    manifest = tmp_path / "datasets.lock.yaml"
+    manifest.write_text("files: []\n", encoding="utf-8")
+    monkeypatch.setenv("EEGDEC_DATA_ROOT", str(tmp_path / "data"))
+    monkeypatch.setenv("EEGDEC_RUNS_ROOT", str(tmp_path / "runs"))
+    monkeypatch.setattr(cli, "load_things_eeg2", fake_loader)
+    monkeypatch.setattr(embeddings, "load_embeddings", fake_embeddings)
+    status = main(
+        [
+            "evaluate",
+            "contrastive",
+            "--subject",
+            "8",
+            "--config",
+            str(config_path),
+            "--device",
+            "cpu",
+            "--data-config",
+            str(REPO_ROOT / "configs" / "data" / "things_eeg2.yaml"),
+            "--manifest",
+            str(manifest),
+        ]
+    )
+    assert status == 0
+    assert [(r["subject"], r["partition"]) for r in requests] == [(8, "test")]
+    out, err = capsys.readouterr()
+    report = json.loads((run_dir / "test.json").read_text())
+    test = report["test"]
+    assert out.splitlines() == [
+        f"sub-08: 5-way test top-1 {test['top1']:.1%} and top-5 {test['top5']:.1%} "
+        "(chance 20.0% and 100.0%), EEG averaged over 4 repetitions, encoder of "
+        f"epoch {report['checkpoint']['epoch']}",
+        f"wrote {run_dir / 'test.json'}",
+    ]
+    assert err.splitlines()[0].startswith(
+        "loaded the test EEG of sub-08 and its image embeddings in "
     )

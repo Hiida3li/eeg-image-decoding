@@ -15,6 +15,9 @@ Training saves a checkpoint after every epoch and resumes from it, so a run
 that is stopped or preempted loses at most one epoch. Each epoch draws its
 shuffling and dropout from its own seed, so a resumed run follows the same
 path as one that was never interrupted.
+
+A finished run is then scored on the test partition by `evaluate_run`, with
+the encoder that validation chose and nothing tuned on the test.
 """
 
 import json
@@ -33,6 +36,7 @@ from pydantic import Field
 from torch import Tensor, nn
 
 from eegdec.config import ConfigError, FrozenConfig
+from eegdec.data.manifest import sha256_file
 from eegdec.data.splits import hash_key, select
 from eegdec.data.things_eeg2 import EEGSplit
 
@@ -41,6 +45,7 @@ IndexArray = npt.NDArray[np.intp]
 
 INITIAL_TEMPERATURE = 0.07  # CLIP's starting value
 MAX_LOGIT_SCALE = 100.0  # CLIP never scales cosine similarities beyond this
+TEST_REPORT = "test.json"  # written into the run folder by `evaluate_run`
 
 
 class MLPEncoder(nn.Module):
@@ -269,6 +274,26 @@ def validation_accuracy(
     return {k: total / len(draws) for k, total in totals.items()}
 
 
+def retrieval_accuracy(
+    encoder: nn.Module,
+    eeg: FloatArray,
+    image_vectors: FloatArray,
+    *,
+    device: torch.device,
+    ks: Sequence[int] = (1, 5),
+) -> dict[int, float]:
+    """Top-k retrieval among every image of `eeg`, from all its repetitions.
+
+    This is the published THINGS-EEG2 test: the test partition holds one image
+    of each of its 200 concepts, and each query is an image's EEG averaged
+    over all 80 repetitions.
+    """
+    every_image = np.arange(len(eeg), dtype=np.intp)[None, :]
+    return validation_accuracy(
+        encoder, eeg, image_vectors, every_image, device=device, ks=ks
+    )
+
+
 class ContrastiveConfig(FrozenConfig):
     """Encoder size, optimizer and the concepts held out for validation."""
 
@@ -370,9 +395,7 @@ def train_contrastive(
     ).to(device)
     loss = ContrastiveLoss().to(device)
     optimizer = make_optimizer(encoder, loss, config)
-    # Settings left at their defaults are not recorded, so a run written
-    # before a setting existed still resumes.
-    settings = config.model_dump(mode="json", exclude_defaults=True)
+    settings = _settings(config)
     history: list[dict[str, Any]] = []
     best: dict[str, Any] | None = None
 
@@ -461,6 +484,94 @@ def train_contrastive(
         validation_concepts=holdout.concepts,
         n_fit_images=len(holdout.fit_rows),
     )
+
+
+def evaluate_run(
+    run_dir: Path,
+    split: EEGSplit,
+    image_vectors: FloatArray,
+    config: ContrastiveConfig,
+    *,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Score a finished run's best encoder on `split` and write `test.json`.
+
+    The run must have trained all its epochs with `config`'s settings. Only
+    `best.pt` is read, the encoder that validation chose; the last epoch's
+    encoder is never scored. Returns the report that `test.json` holds.
+    """
+    if len(image_vectors) != len(split.image_ids):
+        raise ValueError(
+            f"{len(image_vectors)} image vectors for {len(split.image_ids)} images"
+        )
+    history_path = run_dir / "history.json"
+    best_path = run_dir / "best.pt"
+    if not (history_path.is_file() and best_path.is_file()):
+        raise ConfigError(
+            [
+                f"error: no trained run in {run_dir}; "
+                "train it with `eegdec train contrastive`"
+            ]
+        )
+    settings = _settings(config)
+    state = torch.load(best_path, map_location=device, weights_only=True)
+    if state["config"] != settings:
+        raise ConfigError(
+            [
+                f"error: {run_dir} holds a run with other settings; score it "
+                "with the config it was trained with"
+            ]
+        )
+    done = len(json.loads(history_path.read_text(encoding="utf-8"))["epochs"])
+    if done < config.epochs:
+        raise ConfigError(
+            [
+                f"error: the run in {run_dir} stopped after epoch {done} of "
+                f"{config.epochs}; finish it with `eegdec train contrastive`"
+            ]
+        )
+    weights = state["encoder"]
+    encoder = MLPEncoder(
+        weights["mean"],
+        weights["scale"],
+        hidden=config.hidden,
+        dim=image_vectors.shape[1],
+        dropout=config.dropout,
+    ).to(device)
+    encoder.load_state_dict(weights)
+    scores = retrieval_accuracy(encoder, split.eeg, image_vectors, device=device)
+    n_way, n_repetitions = split.eeg.shape[:2]
+    record = state["record"]
+    report = {
+        "config": settings,
+        "checkpoint": {
+            "file": best_path.name,
+            "sha256": sha256_file(best_path),
+            "epoch": record["epoch"],
+            "validation_top1": record["top1"],
+            "validation_top5": record["top5"],
+        },
+        "test": {
+            "n_way": n_way,
+            "repetitions_averaged": n_repetitions,
+            "top1": scores[1],
+            "top5": scores[5],
+            "chance_top1": 1 / n_way,
+            "chance_top5": 5 / n_way,
+        },
+    }
+    (run_dir / TEST_REPORT).write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    return report
+
+
+def _settings(config: ContrastiveConfig) -> dict[str, Any]:
+    """The settings a run records, leaving out those at their defaults.
+
+    A run written before a setting existed thus still resumes.
+    """
+    return config.model_dump(mode="json", exclude_defaults=True)
 
 
 def _save(state: dict[str, Any], path: Path) -> None:
