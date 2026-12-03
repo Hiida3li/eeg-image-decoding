@@ -268,3 +268,27 @@ considered, and why. Newest entries go at the bottom.
   reporting the best.
 - **Reason:** a test score chosen among many is a validation score, and
   overstates what the encoder does on new data.
+
+## A NICE-style convolutional encoder, trained like the MLP
+
+- **Decision:** `TSConvEncoder` follows NICE's temporal-spatial convolution
+  and projection head, with its kernels rescaled from 250 Hz to the 100 Hz
+  data (a 100 ms temporal kernel, mean pooling over 200 ms every 20 ms, 40
+  filters, one spatial filter across all channels). It trains with exactly the
+  MLP's settings, on single trials.
+- **Alternatives:** NICE's own training (averaged repetitions, its optimizer
+  and number of epochs) and data (63 channels at 250 Hz); kernels tuned for
+  100 Hz.
+- **Reason:** holding the training fixed makes the comparison about the
+  encoder alone. NICE's published accuracy rests on data this project does
+  not use, so the comparison here is with the MLP, not with NICE's number.
+
+## Paired tests between encoders
+
+- **Decision:** two encoders are compared on the same test images with
+  McNemar's exact test on top-1 and top-5 hits, from the per-image ranks in
+  `repetitions.json`.
+- **Alternatives:** comparing the two accuracies and their intervals.
+- **Reason:** both encoders rank the same 200 images, so pairing removes each
+  image's difficulty from the comparison; it detects differences that
+  overlapping intervals hide.
