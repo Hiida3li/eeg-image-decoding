@@ -1,0 +1,108 @@
+# Encoders: an MLP against a NICE-style convolution
+
+Does the architecture of the EEG encoder matter, with everything else held
+fixed? This document compares encoders trained into CLIP image space exactly
+like the MLP of [`contrastive.md`](contrastive.md): the same single trials,
+loss, optimizer, batch size, 50 epochs, seed, held-out concepts and once-only
+test. Only the encoder differs.
+
+## The temporal-spatial convolution (TSConv)
+
+NICE's encoder (Song et al., 2024), in `eegdec.encoders.TSConvEncoder`, with
+[`configs/contrastive/tsconv.yaml`](../configs/contrastive/tsconv.yaml):
+
+1. Standardize every channel and time point, as for the MLP.
+2. A temporal convolution: 40 filters of 10 samples (100 ms) along time.
+3. Average pooling over 20 samples (200 ms) every 2 (20 ms), then batch
+   normalization and ELU.
+4. A spatial convolution: 40 filters, each spanning all 17 channels, then
+   batch normalization, ELU and dropout 0.5.
+5. A 1 × 1 convolution and a flatten: 40 filters × 36 time points = 1,440
+   features, as in NICE.
+6. NICE's projection head: a linear layer to 768, a residual block (GELU,
+   linear, dropout 0.5) and layer normalization; then unit length.
+
+About 1.7 million weights, against 2.5 million for the MLP. NICE's kernels of
+25 and 51 samples with stride 5 at 250 Hz are rescaled to about the same
+durations at 100 Hz.
+
+**Not a reproduction of NICE.** NICE used all 63 channels at 250 Hz from 0 to
+1,000 ms, whitened with training data only, and averaged the training
+repetitions; it reached 13.8% top-1 and 39.5% top-5 averaged over 10
+participants. Here: 17 channels at 100 Hz from −200 to 790 ms, the official
+whitening, single trials, two participants.
+
+## Results
+
+Validation: 200-way among held-out training concepts, 4 repetitions averaged.
+Test: 200-way among the test images, 80 repetitions averaged, scored once,
+with 95% Wilson intervals.
+
+| Encoder | Participant | Best epoch | Validation top-1 | Validation top-5 | Validation top-1 at epoch 50 | Test top-1 | Test top-5 |
+|---|---|---:|---:|---:|---:|---|---|
+| MLP | sub-01 | 13 | 11.6% | 32.3% | 7.8% | 13.0% (9.0–18.4) | 45.0% (38.3–51.9) |
+| MLP | sub-08 | 18 | 16.8% | 43.2% | 14.1% | 19.5% (14.6–25.5) | 56.0% (49.1–62.7) |
+| TSConv | sub-01 | 12 | 10.8% | 31.3% | 8.0% | 14.5% (10.3–20.0) | 41.0% (34.4–47.9) |
+| TSConv | sub-08 | 19 | 16.2% | 42.0% | 13.4% | 26.0% (20.4–32.5) | 55.5% (48.6–62.2) |
+
+## Paired comparison on the test images
+
+Both encoders ranked the same 200 test images, so each image is a pair.
+McNemar's exact test counts the images that only one encoder gets right; with
+no difference, each such image is equally likely to favor either encoder.
+
+| Participant | Measure | Right only with TSConv | Right only with the MLP | p |
+|---|---|---:|---:|---:|
+| sub-01 | top-1 | 13 | 10 | 0.68 |
+| sub-01 | top-5 | 18 | 26 | 0.29 |
+| sub-08 | top-1 | 24 | 11 | 0.04 |
+| sub-08 | top-5 | 20 | 21 | 1.00 |
+
+## TSConv's accuracy against repetitions averaged
+
+| Repetitions | sub-01 top-1 | sub-01 top-5 | sub-08 top-1 | sub-08 top-5 |
+|---:|---:|---:|---:|---:|
+| 1 | 4.1% | 14.7% | 6.1% | 20.3% |
+| 2 | 6.0% | 19.8% | 9.2% | 28.2% |
+| 5 | 9.3% | 27.6% | 15.3% | 41.2% |
+| 10 | 11.7% | 31.8% | 18.3% | 46.7% |
+| 20 | 11.9% | 35.1% | 21.1% | 52.0% |
+| 40 | 14.2% | 39.2% | 24.8% | 54.0% |
+| 80 | 14.5% | 41.0% | 26.0% | 55.5% |
+
+## Expected and observed
+
+| Expectation, written before the runs | Observed |
+|---|---|
+| TSConv's test top-1 within 5 points of the MLP's, for both participants | Wrong |
+| No difference detectable on 200 images: McNemar's p on top-1 at least 0.05, for both participants | Wrong |
+| TSConv overfits less: its validation top-1 falls less from the best epoch to epoch 50, for both participants | Wrong |
+| sub-08 decodes better than sub-01 with TSConv as well | Right |
+
+## Reading
+
+The convolution decodes better than the MLP for both participants, and the
+paired test confirms it for at least one, which suggests that structure
+built in along time and across channels helps with this little data.
+
+## Caveats
+
+- Two participants, one seed, one setting per encoder; nothing was tuned.
+- Each test figure comes from 200 images; the paired test is the fair
+  comparison, and it can only detect large differences.
+- The convolution's kernels are rescaled from NICE's, not tuned for this data.
+
+## Commands
+
+```bash
+modal run --detach -m eegdec.cloud --task train --subject 1 --config configs/contrastive/tsconv.yaml
+modal run -m eegdec.cloud --task evaluate --subject 1 --config configs/contrastive/tsconv.yaml
+modal run -m eegdec.cloud --task curve --subject 1 --config configs/contrastive/tsconv.yaml
+```
+
+## References
+
+- Song, Y., Liu, B., Li, X., Shi, N., Wang, Y. and Gao, X. (2024). Decoding
+  natural images from EEG for object recognition. *ICLR 2024*.
+- McNemar, Q. (1947). Note on the sampling error of the difference between
+  correlated proportions or percentages. *Psychometrika* 12, 153–157.
