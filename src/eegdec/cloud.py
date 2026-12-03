@@ -8,6 +8,7 @@ the repository root:
     modal run -m eegdec.cloud                 # fetch, pack, embed, check
     modal run -m eegdec.cloud --task fetch    # one of fetch, pack, embed, check
     modal run --detach -m eegdec.cloud --task train --subject 1
+    modal run -m eegdec.cloud --task evaluate --subject 1
 
 The data come from OSF, found by file name through OSF's public API. Every
 file is checked against the manifest as it is written, so the Volume holds
@@ -267,6 +268,7 @@ VOLUME_MOUNT = "/vol"
 PACK_CPUS = 8  # cores for decoding images; Modal's default request is 0.125
 EMBED_CPUS = 2  # the GPU container only loads arrays and builds the model
 TRAIN_CPUS = 2  # the EEG and the batches live on the GPU
+EVALUATE_CPUS = 2  # one pass of 200 queries needs no GPU
 # The cache and the runs sit beside the data root, not inside it, so the
 # manifest check of the data root never sees them.
 ENVIRONMENT = {
@@ -424,13 +426,37 @@ def train_contrastive(subject: int, config: str) -> None:
         raise RuntimeError("training failed")
 
 
+@app.function(
+    volumes={VOLUME_MOUNT: volume}, cpu=EVALUATE_CPUS, timeout=600, memory=4096
+)
+def evaluate_contrastive(subject: int, config: str) -> None:
+    """Score a finished run's best encoder on the test partition."""
+    from eegdec.cli import main
+
+    status = main(
+        [
+            "evaluate",
+            "contrastive",
+            "--subject",
+            str(subject),
+            "--config",
+            config,
+            "--device",
+            "cpu",
+        ]
+    )
+    volume.commit()
+    if status != 0:
+        raise RuntimeError("evaluation failed")
+
+
 @app.local_entrypoint()
 def run(
     task: str = "all", subject: int = 1, config: str = "configs/contrastive/mlp.yaml"
 ) -> None:
-    """Run one task (fetch, pack, embed, check, train), or the first four in order.
+    """Run one task (fetch, pack, embed, check, train, evaluate), or the first four.
 
-    train uses --subject and --config, a path inside the repository.
+    train and evaluate use --subject and --config, a path inside the repository.
     """
     tasks = {
         "fetch": fetch_data,
@@ -441,10 +467,12 @@ def run(
     if task == "train":
         train_contrastive.remote(subject, config)
         return
+    if task == "evaluate":
+        evaluate_contrastive.remote(subject, config)
+        return
     if task != "all" and task not in tasks:
-        raise SystemExit(
-            f"error: --task must be all or one of {', '.join([*tasks, 'train'])}"
-        )
+        names = ", ".join([*tasks, "train", "evaluate"])
+        raise SystemExit(f"error: --task must be all or one of {names}")
     for name, function in tasks.items():
         if task in ("all", name):
             function.remote()

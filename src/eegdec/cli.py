@@ -109,28 +109,43 @@ def _parser() -> argparse.ArgumentParser:
         "contrastive",
         help="an EEG encoder trained against the CLIP image embeddings",
     )
-    contrastive.add_argument("--subject", type=int, required=True)
-    contrastive.add_argument(
+    _add_contrastive_options(contrastive, "training")
+    contrastive.set_defaults(handler=_train_contrastive)
+
+    evaluate = commands.add_parser(
+        "evaluate", help="score trained decoders on the test partition"
+    )
+    evaluate_commands = evaluate.add_subparsers(required=True, metavar="model")
+    scored = evaluate_commands.add_parser(
+        "contrastive",
+        help="200-way retrieval by the best encoder of a contrastive run",
+    )
+    _add_contrastive_options(scored, "scoring")
+    scored.set_defaults(handler=_evaluate_contrastive)
+    return parser
+
+
+def _add_contrastive_options(command: argparse.ArgumentParser, purpose: str) -> None:
+    command.add_argument("--subject", type=int, required=True)
+    command.add_argument(
         "--config",
         type=Path,
         default=DEFAULT_CONTRASTIVE_CONFIG,
         help=f"training config (default: {DEFAULT_CONTRASTIVE_CONFIG})",
     )
-    contrastive.add_argument(
+    command.add_argument(
         "--device",
         choices=["auto", "mps", "cuda", "cpu"],
         default="auto",
-        help="device for training (default: auto)",
+        help=f"device for {purpose} (default: auto)",
     )
-    contrastive.add_argument(
+    command.add_argument(
         "--data-config",
         type=Path,
         default=DEFAULT_DATA_CONFIG,
         help=f"data config (default: {DEFAULT_DATA_CONFIG})",
     )
-    _add_manifest_option(contrastive)
-    contrastive.set_defaults(handler=_train_contrastive)
-    return parser
+    _add_manifest_option(command)
 
 
 def _add_partition_option(command: argparse.ArgumentParser, verb: str) -> None:
@@ -340,7 +355,7 @@ def _train_contrastive(args: argparse.Namespace) -> int:
     )
     _report(f"loaded the training EEG of {subject} and its image embeddings", start)
     device = embeddings.pick_device(args.device)
-    run_dir = paths.runs_root / "contrastive" / args.config.stem / subject
+    run_dir = _contrastive_run_dir(paths, args)
     result = contrastive.train_contrastive(
         split,
         image_vectors,
@@ -359,6 +374,54 @@ def _train_contrastive(args: argparse.Namespace) -> int:
     )
     print(f"wrote the run to {run_dir}")
     return 0
+
+
+def _evaluate_contrastive(args: argparse.Namespace) -> int:
+    # Imported here so the other commands start without loading torch.
+    from eegdec import contrastive
+    from eegdec import image_embeddings as embeddings
+
+    paths = PathsConfig.from_env()
+    config = load_config(args.config, contrastive.ContrastiveConfig)
+    data_config = load_config(args.data_config, ThingsEEG2Config)
+    manifest = load_config(args.manifest, Manifest)
+    subject = f"sub-{args.subject:02d}"
+    start = time.perf_counter()
+    split = load_things_eeg2(
+        subject=args.subject,
+        partition="test",
+        config=data_config,
+        data_root=_data_root(paths),
+        manifest=manifest,
+    )
+    image_vectors = embeddings.load_embeddings(
+        paths.cache_root, embeddings.CLIP_VIT_L_14, "test", split.image_ids
+    )
+    _report(f"loaded the test EEG of {subject} and its image embeddings", start)
+    run_dir = _contrastive_run_dir(paths, args)
+    report = contrastive.evaluate_run(
+        run_dir,
+        split,
+        image_vectors,
+        config,
+        device=embeddings.pick_device(args.device),
+    )
+    test = report["test"]
+    print(
+        f"{subject}: {test['n_way']}-way test top-1 {test['top1']:.1%} and top-5 "
+        f"{test['top5']:.1%} (chance {test['chance_top1']:.1%} and "
+        f"{test['chance_top5']:.1%}), EEG averaged over "
+        f"{test['repetitions_averaged']} repetitions, encoder of epoch "
+        f"{report['checkpoint']['epoch']}"
+    )
+    print(f"wrote {run_dir / contrastive.TEST_REPORT}")
+    return 0
+
+
+def _contrastive_run_dir(paths: PathsConfig, args: argparse.Namespace) -> Path:
+    """Where a participant's run of a contrastive config lives."""
+    config: Path = args.config
+    return paths.runs_root / "contrastive" / config.stem / f"sub-{args.subject:02d}"
 
 
 def _log(line: str) -> None:
