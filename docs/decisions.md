@@ -205,3 +205,66 @@ considered, and why. Newest entries go at the bottom.
   the rule before the run keeps the result from being read in the network's
   favor afterwards. A fixed number of epochs gives fits on averaged examples
   fewer updates; `docs/baselines.md` lists this as an open check.
+
+## CLIP ViT-L/14 image embeddings as decoding targets
+
+- **Decision:** the encoder maps EEG onto the frozen image embeddings of CLIP
+  ViT-L/14 (OpenAI weights through OpenCLIP, `ViT-L-14-quickgelu`, pinned by
+  SHA-256), scaled to unit length: 768 values per image.
+- **Alternatives:** a larger CLIP (ViT-H/14); self-supervised image features
+  such as DINOv2; text embeddings of the concept names.
+- **Reason:** CLIP image embeddings are the usual target in EEG-to-image work,
+  so results compare with published ones. ViT-L/14 embeds all 16,740 images in
+  minutes on one L4 GPU. Stable unCLIP-L, a diffusion model fine-tuned to
+  accept exactly these embeddings, keeps image reconstruction possible without
+  training a generator.
+
+## Contrastive training on single trials
+
+- **Decision:** the encoder trains on single trials with CLIP's symmetric
+  InfoNCE loss. The temperature is learned from 0.07 and kept at 0.01 or above;
+  AdamW decays the weight matrices only.
+- **Alternatives:** training on each image's 4-repetition average; regression
+  onto the CLIP vectors (mean squared error or cosine); a fixed temperature.
+- **Reason:** single trials give four times as many examples, and their noise
+  acts as augmentation. Retrieval needs each EEG vector to be closer to its own
+  image than to the others, which the contrastive loss optimizes directly;
+  regression only asks each vector to be close. The temperature and its bounds
+  are CLIP's tested defaults. The cost: validation and test queries are
+  averages, less noisy and smaller after standardization than any training
+  input (`docs/contrastive.md`, open checks).
+
+## Validation of the contrastive encoder
+
+- **Decision:** 200 whole training concepts are held out by hash (seed 0).
+  Validation scores 200-way retrieval in 10 draws, one image per held-out
+  concept each, from EEG averaged over the 4 repetitions; the epoch with the
+  best mean top-1 is kept.
+- **Alternatives:** holding out images of concepts that are also trained on;
+  choosing the epoch on the test partition; a fixed number of epochs.
+- **Reason:** the test concepts never occur in training, so validation must
+  hold out whole concepts too; held-out images of trained concepts would
+  measure recognition of known concepts and overstate accuracy. One image per
+  concept among 200 matches the test's difficulty.
+
+## A shuffled-target control
+
+- **Decision:** `configs/contrastive/mlp-shuffled.yaml` trains the same
+  encoder on permuted image vectors, and its validation and test scores must
+  sit at chance. It runs whenever a result looks better than expected.
+- **Alternatives:** relying on the unit tests of the split and scoring code.
+- **Reason:** the control exercises the whole pipeline on real data and
+  catches leaks in scoring or in how targets reach the model that small test
+  data can miss. It cannot detect overlap between fitting and validation
+  concepts; the holdout tests cover that.
+
+## The test partition is scored once per run
+
+- **Decision:** `eegdec evaluate contrastive` scores a finished run's
+  `best.pt` once and writes `test.json`, with the checkpoint's SHA-256.
+  Expected ranges are written down before the scoring run, and nothing is
+  chosen on the result.
+- **Alternatives:** scoring the test partition after every epoch and
+  reporting the best.
+- **Reason:** a test score chosen among many is a validation score, and
+  overstates what the encoder does on new data.

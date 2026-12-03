@@ -27,7 +27,11 @@ from eegdec.contrastive import (
     hold_out_concepts,
     input_statistics,
     make_optimizer,
+    repetition_curve,
+    repetition_curve_run,
+    repetition_groups,
     retrieval_accuracy,
+    retrieval_ranks,
     shuffle_fit_targets,
     top_k_accuracy,
     train_contrastive,
@@ -849,3 +853,174 @@ def test_the_command_scores_a_participants_test_partition(
     assert err.splitlines()[0].startswith(
         "loaded the test EEG of sub-08 and its image embeddings in "
     )
+
+
+def test_ranks_count_the_candidates_scoring_at_least_as_high() -> None:
+    queries = torch.tensor([[1.0, 0, 0], [1.0, 0.2, 0], [0, 0, 1]])
+    # Query 1 is closer to candidate 0 than to its own candidate 1.
+    assert retrieval_ranks(unit(queries), torch.eye(3)).tolist() == [0, 1, 0]
+    tied = retrieval_ranks(unit(torch.ones(3, 2)), unit(torch.ones(3, 2)))
+    assert tied.tolist() == [2, 2, 2]
+
+
+def test_repetition_groups_are_disjoint_and_sorted() -> None:
+    groups = repetition_groups(4, 10, 3, np.random.default_rng(0))
+    assert groups.shape == (3, 4, 3)
+    for image in range(4):
+        used = groups[:, image].ravel()
+        assert len(set(used.tolist())) == 9
+        assert used.min() >= 0
+        assert used.max() < 10
+        assert (np.diff(groups[:, image], axis=1) > 0).all()
+    whole = repetition_groups(4, 10, 10, np.random.default_rng(0))
+    assert whole.shape == (1, 4, 10)
+    assert (whole[0] == np.arange(10)).all()
+    shuffled = repetition_groups(50, 10, 1, np.random.default_rng(0))[:, :, 0]
+    assert len({tuple(column) for column in shuffled.T}) > 1
+
+
+@pytest.mark.parametrize("size", [0, 11])
+def test_repetition_groups_reject_impossible_sizes(size: int) -> None:
+    with pytest.raises(ValueError, match="cannot group"):
+        repetition_groups(4, 10, size, np.random.default_rng(0))
+
+
+def test_the_curve_rises_with_averaging_and_ends_at_the_full_average() -> None:
+    rng = np.random.default_rng(3)
+    signal = rng.normal(size=(40, 2, 3)).astype(np.float32)
+    noise = rng.normal(size=(40, 8, 2, 3)).astype(np.float32) * 2.5
+    eeg = signal[:, None] + noise
+    image_vectors = unit(torch.from_numpy(signal).flatten(1)).numpy()
+    model = OnlyWhenEvaluating()
+    curve = repetition_curve(
+        model,
+        eeg,
+        image_vectors,
+        counts=[1, 2, 4, 8],
+        rng=np.random.default_rng(0),
+        device=CPU,
+    )
+    assert [point["repetitions"] for point in curve] == [1, 2, 4, 8]
+    assert [point["groups"] for point in curve] == [8, 4, 2, 1]
+    assert curve[0]["top1"] < curve[2]["top1"] < curve[3]["top1"]
+    full = retrieval_accuracy(model, eeg, image_vectors, device=CPU)
+    assert (curve[-1]["top1"], curve[-1]["top5"]) == (full[1], full[5])
+    assert curve[-1]["top1_sd"] == 0.0
+    assert model.training, "the curve left the encoder in evaluation mode"
+
+
+def test_the_curve_run_reports_every_count_and_each_images_rank(
+    tmp_path: Path,
+) -> None:
+    split, vectors = learnable_split()
+    run_dir = tmp_path / "run"
+    result = train_contrastive(
+        split, vectors, SMALL, run_dir=run_dir, device=CPU, log=lambda _: None
+    )
+    clean, rows = held_out_partition(split, SMALL)
+    # Noise that cancels in the full average, so single repetitions rank badly.
+    eeg = clean.eeg.copy()
+    swing = np.random.default_rng(5).normal(size=eeg[:, 0].shape) * 50
+    eeg[:, 0] += swing.astype(np.float32)
+    eeg[:, 1] -= swing.astype(np.float32)
+    test_split = EEGSplit(
+        eeg=eeg,
+        image_ids=clean.image_ids,
+        concepts=clean.concepts,
+        channels=clean.channels,
+        times_s=clean.times_s,
+    )
+    with pytest.raises(ConfigError, match="no trained run"):
+        repetition_curve_run(
+            tmp_path / "missing", test_split, vectors[rows], SMALL, device=CPU
+        )
+    report = repetition_curve_run(run_dir, test_split, vectors[rows], SMALL, device=CPU)
+    scored = evaluate_run(run_dir, test_split, vectors[rows], SMALL, device=CPU)
+    counts = [point["repetitions"] for point in report["curve"]]
+    assert counts == [1, 2, 4]
+    assert [point["groups"] for point in report["curve"]] == [4, 2, 1]
+    last = report["curve"][-1]
+    assert (last["top1"], last["top5"]) == (
+        scored["test"]["top1"],
+        scored["test"]["top5"],
+    )
+    ranks = np.array(report["ranks"])
+    assert len(ranks) == 5
+    assert last["top1"] >= 0.6, "the full average should cancel the noise"
+    assert report["curve"][0]["top1"] < last["top1"]
+    assert float((ranks < 1).mean()) == last["top1"]
+    assert float((ranks < 5).mean()) == last["top5"]
+    assert report["image_ids"] == list(test_split.image_ids)
+    assert report["checkpoint"]["epoch"] == result.best["epoch"]
+    assert (report["n_way"], report["chance_top1"]) == (5, 0.2)
+    assert json.loads((run_dir / "repetitions.json").read_text()) == report
+
+
+def test_the_command_prints_the_curve_as_a_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    split, vectors = learnable_split()
+    config = SMALL.model_copy(update={"epochs": 3})
+    test_split, rows = held_out_partition(split, config)
+    test_vectors: np.ndarray[Any, np.dtype[np.float32]] = vectors[rows]
+    run_dir = tmp_path / "runs" / "contrastive" / "small" / "sub-01"
+    train_contrastive(
+        split, vectors, config, run_dir=run_dir, device=CPU, log=lambda _: None
+    )
+    partitions: list[str] = []
+
+    def fake_loader(**kwargs: Any) -> EEGSplit:
+        partitions.append(kwargs["partition"])
+        return test_split
+
+    def fake_embeddings(
+        cache_root: Path,
+        teacher: embeddings.Teacher,
+        partition: str,
+        image_ids: tuple[str, ...],
+    ) -> np.ndarray[Any, np.dtype[np.float32]]:
+        assert partition == "test"
+        return test_vectors
+
+    (tmp_path / "data").mkdir()
+    config_path = tmp_path / "small.yaml"
+    config_path.write_text(json.dumps(config.model_dump(mode="json")), encoding="utf-8")
+    manifest = tmp_path / "datasets.lock.yaml"
+    manifest.write_text("files: []\n", encoding="utf-8")
+    monkeypatch.setenv("EEGDEC_DATA_ROOT", str(tmp_path / "data"))
+    monkeypatch.setenv("EEGDEC_RUNS_ROOT", str(tmp_path / "runs"))
+    monkeypatch.setattr(cli, "load_things_eeg2", fake_loader)
+    monkeypatch.setattr(embeddings, "load_embeddings", fake_embeddings)
+    status = main(
+        [
+            "evaluate",
+            "repetitions",
+            "--subject",
+            "1",
+            "--config",
+            str(config_path),
+            "--device",
+            "cpu",
+            "--data-config",
+            str(REPO_ROOT / "configs" / "data" / "things_eeg2.yaml"),
+            "--manifest",
+            str(manifest),
+        ]
+    )
+    assert status == 0
+    assert partitions == ["test"]
+    out = capsys.readouterr().out.splitlines()
+    report = json.loads((run_dir / "repetitions.json").read_text())
+    assert out[0].startswith("sub-01: 5-way test accuracy against repetitions")
+    assert out[1:3] == [
+        "| Repetitions | Groups | Top-1 | Top-5 |",
+        "|---:|---:|---:|---:|",
+    ]
+    rows_printed = [
+        f"| {p['repetitions']} | {p['groups']} | {p['top1']:.1%} | {p['top5']:.1%} |"
+        for p in report["curve"]
+    ]
+    assert out[3:6] == rows_printed
+    assert out[6] == f"wrote {run_dir / 'repetitions.json'}"

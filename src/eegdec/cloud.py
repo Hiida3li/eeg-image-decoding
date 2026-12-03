@@ -9,6 +9,7 @@ the repository root:
     modal run -m eegdec.cloud --task fetch    # one of fetch, pack, embed, check
     modal run --detach -m eegdec.cloud --task train --subject 1
     modal run -m eegdec.cloud --task evaluate --subject 1
+    modal run -m eegdec.cloud --task curve --subject 1
 
 The data come from OSF, found by file name through OSF's public API. Every
 file is checked against the manifest as it is written, so the Volume holds
@@ -450,13 +451,38 @@ def evaluate_contrastive(subject: int, config: str) -> None:
         raise RuntimeError("evaluation failed")
 
 
+@app.function(
+    volumes={VOLUME_MOUNT: volume}, cpu=EVALUATE_CPUS, timeout=600, memory=4096
+)
+def repetition_curve(subject: int, config: str) -> None:
+    """A finished run's test accuracy against the repetitions averaged."""
+    from eegdec.cli import main
+
+    status = main(
+        [
+            "evaluate",
+            "repetitions",
+            "--subject",
+            str(subject),
+            "--config",
+            config,
+            "--device",
+            "cpu",
+        ]
+    )
+    volume.commit()
+    if status != 0:
+        raise RuntimeError("the repetition curve failed")
+
+
 @app.local_entrypoint()
 def run(
     task: str = "all", subject: int = 1, config: str = "configs/contrastive/mlp.yaml"
 ) -> None:
-    """Run one task (fetch, pack, embed, check, train, evaluate), or the first four.
+    """Run one task (fetch, pack, embed, check, train, evaluate, curve).
 
-    train and evaluate use --subject and --config, a path inside the repository.
+    Without --task, the first four run in order. train, evaluate and curve use
+    --subject and --config, a path inside the repository.
     """
     tasks = {
         "fetch": fetch_data,
@@ -470,8 +496,11 @@ def run(
     if task == "evaluate":
         evaluate_contrastive.remote(subject, config)
         return
+    if task == "curve":
+        repetition_curve.remote(subject, config)
+        return
     if task != "all" and task not in tasks:
-        names = ", ".join([*tasks, "train", "evaluate"])
+        names = ", ".join([*tasks, "train", "evaluate", "curve"])
         raise SystemExit(f"error: --task must be all or one of {names}")
     for name, function in tasks.items():
         if task in ("all", name):

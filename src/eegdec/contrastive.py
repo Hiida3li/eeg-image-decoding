@@ -18,6 +18,8 @@ path as one that was never interrupted.
 
 A finished run is then scored on the test partition by `evaluate_run`, with
 the encoder that validation chose and nothing tuned on the test.
+`repetition_curve_run` describes the same encoder further: its test accuracy
+against the number of repetitions averaged per query.
 """
 
 import json
@@ -46,6 +48,10 @@ IndexArray = npt.NDArray[np.intp]
 INITIAL_TEMPERATURE = 0.07  # CLIP's starting value
 MAX_LOGIT_SCALE = 100.0  # CLIP never scales cosine similarities beyond this
 TEST_REPORT = "test.json"  # written into the run folder by `evaluate_run`
+CURVE_REPORT = "repetitions.json"  # written by `repetition_curve_run`
+# Repetitions averaged per query on the repetition curve; the partition's own
+# count is always added, so the curve ends at the full average.
+REPETITION_COUNTS = (1, 2, 5, 10, 20, 40, 80)
 
 
 class MLPEncoder(nn.Module):
@@ -146,15 +152,23 @@ def top_k_accuracy(
     counts as ranking above it, so an encoder that maps everything to one
     vector scores zero rather than perfectly.
     """
+    ranks = retrieval_ranks(queries, candidates)
+    return {k: float((ranks < k).float().mean()) for k in ks}
+
+
+def retrieval_ranks(queries: Tensor, candidates: Tensor) -> Tensor:
+    """Each query's rank of its own candidate, 0 being the best.
+
+    Query i belongs to candidate i. The rank counts the other candidates that
+    score at least as high, so ties count against the right one.
+    """
     if queries.shape != candidates.shape:
         raise ValueError(
             f"{tuple(queries.shape)} queries for {tuple(candidates.shape)} candidates"
         )
     similarity = queries @ candidates.T
     right = similarity.diagonal()
-    # Rank 0 is best: the number of other candidates scoring at least as high.
-    ranks = (similarity >= right[:, None]).sum(dim=1) - 1
-    return {k: float((ranks < k).float().mean()) for k in ks}
+    return (similarity >= right[:, None]).sum(dim=1) - 1
 
 
 @dataclass(frozen=True)
@@ -294,6 +308,67 @@ def retrieval_accuracy(
     )
 
 
+def repetition_groups(
+    n_images: int, n_repetitions: int, size: int, rng: np.random.Generator
+) -> IndexArray:
+    """Disjoint groups of `size` repetitions per image: groups x images x size.
+
+    Each image's repetitions are shuffled on their own and cut into
+    `n_repetitions // size` groups; repetitions left over are not used. Each
+    group lists its repetitions in ascending order, so a group of all
+    repetitions averages them in the stored order.
+    """
+    if not 1 <= size <= n_repetitions:
+        raise ValueError(f"cannot group {n_repetitions} repetitions by {size}")
+    order = rng.permuted(np.tile(np.arange(n_repetitions), (n_images, 1)), axis=1)
+    n_groups = n_repetitions // size
+    groups = np.sort(order[:, : n_groups * size].reshape(n_images, n_groups, size))
+    return groups.transpose(1, 0, 2).astype(np.intp)
+
+
+def repetition_curve(
+    encoder: nn.Module,
+    eeg: FloatArray,
+    image_vectors: FloatArray,
+    *,
+    counts: Sequence[int],
+    rng: np.random.Generator,
+    device: torch.device,
+) -> list[dict[str, float]]:
+    """Retrieval among every image of `eeg`, by repetitions averaged per query.
+
+    For each count, every disjoint group of that many repetitions is scored
+    as one retrieval problem; a point is the mean over the groups, with their
+    standard deviation. The groups of one count share their images, so they
+    are not independent samples.
+    """
+    was_training = encoder.training
+    encoder.eval()
+    candidates = torch.from_numpy(image_vectors).to(device)
+    images = np.arange(len(eeg))[:, None]
+    curve = []
+    with torch.no_grad():
+        for size in counts:
+            scores: dict[int, list[float]] = {1: [], 5: []}
+            for group in repetition_groups(len(eeg), eeg.shape[1], size, rng):
+                averaged = torch.from_numpy(eeg[images, group].mean(axis=1))
+                queries = encoder(averaged.to(device))
+                for k, value in top_k_accuracy(queries, candidates).items():
+                    scores[k].append(value)
+            curve.append(
+                {
+                    "repetitions": size,
+                    "groups": len(scores[1]),
+                    "top1": float(np.mean(scores[1])),
+                    "top5": float(np.mean(scores[5])),
+                    "top1_sd": float(np.std(scores[1])),
+                    "top5_sd": float(np.std(scores[5])),
+                }
+            )
+    encoder.train(was_training)
+    return curve
+
+
 class ContrastiveConfig(FrozenConfig):
     """Encoder size, optimizer and the concepts held out for validation."""
 
@@ -386,13 +461,7 @@ def train_contrastive(
     )
     mean, scale = input_statistics(split.eeg[holdout.fit_rows])
     torch.manual_seed(config.seed)
-    encoder = MLPEncoder(
-        mean,
-        scale,
-        hidden=config.hidden,
-        dim=image_vectors.shape[1],
-        dropout=config.dropout,
-    ).to(device)
+    encoder = build_encoder(config, mean, scale, dim=image_vectors.shape[1]).to(device)
     loss = ContrastiveLoss().to(device)
     optimizer = make_optimizer(encoder, loss, config)
     settings = _settings(config)
@@ -500,10 +569,98 @@ def evaluate_run(
     `best.pt` is read, the encoder that validation chose; the last epoch's
     encoder is never scored. Returns the report that `test.json` holds.
     """
-    if len(image_vectors) != len(split.image_ids):
-        raise ValueError(
-            f"{len(image_vectors)} image vectors for {len(split.image_ids)} images"
-        )
+    _check_vectors(split, image_vectors)
+    encoder, checkpoint = load_best_encoder(
+        run_dir, config, dim=image_vectors.shape[1], device=device
+    )
+    scores = retrieval_accuracy(encoder, split.eeg, image_vectors, device=device)
+    n_way, n_repetitions = split.eeg.shape[:2]
+    report = {
+        "config": _settings(config),
+        "checkpoint": checkpoint,
+        "test": {
+            "n_way": n_way,
+            "repetitions_averaged": n_repetitions,
+            "top1": scores[1],
+            "top5": scores[5],
+            "chance_top1": 1 / n_way,
+            "chance_top5": 5 / n_way,
+        },
+    }
+    (run_dir / TEST_REPORT).write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    return report
+
+
+def repetition_curve_run(
+    run_dir: Path,
+    split: EEGSplit,
+    image_vectors: FloatArray,
+    config: ContrastiveConfig,
+    *,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Describe a finished run's best encoder on `split` and write `repetitions.json`.
+
+    The curve scores the encoder with 1, 2, 5, ... repetitions averaged per
+    query, up to all of them (`REPETITION_COUNTS`), and the report keeps each
+    image's rank with all repetitions averaged, for paired comparisons between
+    runs. Its last point repeats the test score; nothing is chosen on it.
+    """
+    _check_vectors(split, image_vectors)
+    encoder, checkpoint = load_best_encoder(
+        run_dir, config, dim=image_vectors.shape[1], device=device
+    )
+    n_way, n_repetitions = split.eeg.shape[:2]
+    counts = sorted(
+        {c for c in REPETITION_COUNTS if c < n_repetitions} | {n_repetitions}
+    )
+    curve = repetition_curve(
+        encoder,
+        split.eeg,
+        image_vectors,
+        counts=counts,
+        rng=np.random.default_rng([config.seed, 2]),
+        device=device,
+    )
+    encoder.eval()
+    with torch.no_grad():
+        queries = encoder(torch.from_numpy(split.eeg.mean(axis=1)).to(device))
+        ranks = retrieval_ranks(queries, torch.from_numpy(image_vectors).to(device))
+    report = {
+        "config": _settings(config),
+        "checkpoint": checkpoint,
+        "n_way": n_way,
+        "chance_top1": 1 / n_way,
+        "chance_top5": 5 / n_way,
+        "curve": curve,
+        "image_ids": list(split.image_ids),
+        "ranks": [int(rank) for rank in ranks.cpu()],
+    }
+    (run_dir / CURVE_REPORT).write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    return report
+
+
+def build_encoder(
+    config: ContrastiveConfig, mean: Tensor, scale: Tensor, *, dim: int
+) -> nn.Module:
+    """The encoder a config describes, for EEG shaped like `mean`."""
+    return MLPEncoder(
+        mean, scale, hidden=config.hidden, dim=dim, dropout=config.dropout
+    )
+
+
+def load_best_encoder(
+    run_dir: Path, config: ContrastiveConfig, *, dim: int, device: torch.device
+) -> tuple[nn.Module, dict[str, Any]]:
+    """A finished run's best encoder, and a record of its checkpoint.
+
+    The run must have trained all its epochs with `config`'s settings. Only
+    `best.pt`, the encoder that validation chose, is read.
+    """
     history_path = run_dir / "history.json"
     best_path = run_dir / "best.pt"
     if not (history_path.is_file() and best_path.is_file()):
@@ -513,9 +670,8 @@ def evaluate_run(
                 "train it with `eegdec train contrastive`"
             ]
         )
-    settings = _settings(config)
     state = torch.load(best_path, map_location=device, weights_only=True)
-    if state["config"] != settings:
+    if state["config"] != _settings(config):
         raise ConfigError(
             [
                 f"error: {run_dir} holds a run with other settings; score it "
@@ -531,39 +687,24 @@ def evaluate_run(
             ]
         )
     weights = state["encoder"]
-    encoder = MLPEncoder(
-        weights["mean"],
-        weights["scale"],
-        hidden=config.hidden,
-        dim=image_vectors.shape[1],
-        dropout=config.dropout,
-    ).to(device)
+    encoder = build_encoder(config, weights["mean"], weights["scale"], dim=dim)
     encoder.load_state_dict(weights)
-    scores = retrieval_accuracy(encoder, split.eeg, image_vectors, device=device)
-    n_way, n_repetitions = split.eeg.shape[:2]
     record = state["record"]
-    report = {
-        "config": settings,
-        "checkpoint": {
-            "file": best_path.name,
-            "sha256": sha256_file(best_path),
-            "epoch": record["epoch"],
-            "validation_top1": record["top1"],
-            "validation_top5": record["top5"],
-        },
-        "test": {
-            "n_way": n_way,
-            "repetitions_averaged": n_repetitions,
-            "top1": scores[1],
-            "top5": scores[5],
-            "chance_top1": 1 / n_way,
-            "chance_top5": 5 / n_way,
-        },
+    checkpoint = {
+        "file": best_path.name,
+        "sha256": sha256_file(best_path),
+        "epoch": record["epoch"],
+        "validation_top1": record["top1"],
+        "validation_top5": record["top5"],
     }
-    (run_dir / TEST_REPORT).write_text(
-        json.dumps(report, indent=2) + "\n", encoding="utf-8"
-    )
-    return report
+    return encoder.to(device).eval(), checkpoint
+
+
+def _check_vectors(split: EEGSplit, image_vectors: FloatArray) -> None:
+    if len(image_vectors) != len(split.image_ids):
+        raise ValueError(
+            f"{len(image_vectors)} image vectors for {len(split.image_ids)} images"
+        )
 
 
 def _settings(config: ContrastiveConfig) -> dict[str, Any]:
