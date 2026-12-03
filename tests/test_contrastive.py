@@ -23,6 +23,7 @@ from eegdec.contrastive import (
     ContrastiveConfig,
     ContrastiveLoss,
     MLPEncoder,
+    build_encoder,
     evaluate_run,
     hold_out_concepts,
     input_statistics,
@@ -39,6 +40,7 @@ from eegdec.contrastive import (
     validation_accuracy,
 )
 from eegdec.data.things_eeg2 import EEGSplit
+from eegdec.encoders import TSConvEncoder
 
 CPU = torch.device("cpu")
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1024,3 +1026,124 @@ def test_the_command_prints_the_curve_as_a_table(
     ]
     assert out[3:6] == rows_printed
     assert out[6] == f"wrote {run_dir / 'repetitions.json'}"
+
+
+# A temporal-spatial convolution small enough for 3 channels x 4 time points.
+SMALL_TSCONV = ContrastiveConfig(
+    seed=0,
+    validation_concepts=5,
+    dropout=0.1,
+    batch_size=16,
+    epochs=12,
+    learning_rate=0.01,
+    weight_decay=0.001,
+    encoder="tsconv",
+    filters=8,
+    temporal_kernel=2,
+    pool=2,
+    pool_stride=1,
+)
+
+
+def test_earlier_configs_record_the_same_settings() -> None:
+    def recorded(name: str) -> dict[str, Any]:
+        config = load_config(
+            REPO_ROOT / "configs" / "contrastive" / name, ContrastiveConfig
+        )
+        return config.model_dump(mode="json", exclude_defaults=True)
+
+    mlp = {
+        "seed": 0,
+        "validation_concepts": 200,
+        "hidden": 1024,
+        "dropout": 0.5,
+        "batch_size": 256,
+        "epochs": 50,
+        "learning_rate": 0.0003,
+        "weight_decay": 0.01,
+    }
+    assert recorded("mlp.yaml") == mlp
+    assert recorded("mlp-shuffled.yaml") == mlp | {"shuffle_targets": True}
+    tsconv = {k: v for k, v in mlp.items() if k != "hidden"} | {"encoder": "tsconv"}
+    assert recorded("tsconv.yaml") == tsconv
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({"hidden": None}, "needs hidden"),
+        ({"pool": 3}, "settings of tsconv, not of mlp"),
+        ({"encoder": "tsconv"}, "hidden is a setting of the mlp"),
+    ],
+)
+def test_settings_must_fit_the_encoder(settings: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        ContrastiveConfig.model_validate(SMALL.model_dump() | settings)
+
+
+def test_a_full_dump_of_either_encoder_loads_again() -> None:
+    for config in (SMALL, SMALL_TSCONV):
+        assert ContrastiveConfig.model_validate(config.model_dump()) == config
+
+
+def test_the_config_chooses_the_encoder() -> None:
+    mean, scale = torch.zeros(3, 4), torch.ones(3, 4)
+    assert isinstance(build_encoder(SMALL, mean, scale, dim=8), MLPEncoder)
+    convolution = build_encoder(SMALL_TSCONV, mean, scale, dim=8)
+    assert isinstance(convolution, TSConvEncoder)
+    assert convolution.features[0].weight.shape == (8, 1, 1, 2)
+
+
+def test_weight_decay_covers_the_convolution_kernels() -> None:
+    model = build_encoder(SMALL_TSCONV, torch.zeros(3, 4), torch.ones(3, 4), dim=8)
+    decayed, spared = make_optimizer(
+        model, ContrastiveLoss(), SMALL_TSCONV
+    ).param_groups
+    kernels = {id(m.weight) for m in model.modules() if isinstance(m, nn.Conv2d)}
+    assert kernels <= {id(p) for p in decayed["params"]}
+    norms = {
+        id(p)
+        for m in model.modules()
+        if isinstance(m, nn.BatchNorm2d | nn.LayerNorm)
+        for p in m.parameters()
+    }
+    assert norms <= {id(p) for p in spared["params"]}
+
+
+def test_a_convolutional_run_learns_resumes_and_scores(tmp_path: Path) -> None:
+    split, vectors = learnable_split()
+    config = SMALL_TSCONV.model_copy(update={"epochs": 4})
+    straight = train_contrastive(
+        split, vectors, config, run_dir=tmp_path / "a", device=CPU, log=lambda _: None
+    )
+    assert straight.best["top1"] >= 0.6, "the encoder should beat 20% chance"
+
+    def stop_after_one() -> None:
+        raise PreemptedError
+
+    with pytest.raises(PreemptedError):
+        train_contrastive(
+            split,
+            vectors,
+            config,
+            run_dir=tmp_path / "b",
+            device=CPU,
+            log=lambda _: None,
+            after_checkpoint=stop_after_one,
+        )
+    resumed = train_contrastive(
+        split, vectors, config, run_dir=tmp_path / "b", device=CPU, log=lambda _: None
+    )
+    assert without_times(resumed.history) == without_times(straight.history)
+    b = torch.load(tmp_path / "b" / "last.pt", weights_only=True)["encoder"]
+    assert any("running_mean" in name for name in b)
+    for name, tensor in torch.load(tmp_path / "a" / "last.pt", weights_only=True)[
+        "encoder"
+    ].items():
+        torch.testing.assert_close(b[name], tensor, rtol=0, atol=0)
+    test_split, rows = held_out_partition(split, config)
+    report = evaluate_run(tmp_path / "a", test_split, vectors[rows], config, device=CPU)
+    assert report["config"]["encoder"] == "tsconv"
+    assert report["checkpoint"]["epoch"] == straight.best["epoch"]
+    with pytest.raises(ConfigError, match="other settings"):
+        evaluate_run(tmp_path / "a", test_split, vectors[rows], SMALL, device=CPU)
