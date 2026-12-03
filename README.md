@@ -8,7 +8,8 @@ reconstruction.
 **Status:** in development. The THINGS-EEG2 data have been checked and explored
 for two participants (see the [protocol card](docs/things_eeg2_protocol.md)),
 and classic baselines and a two-layer network, written in NumPy, have been
-compared on the training data. No results on the test set yet.
+compared on the training data. A contrastive encoder maps EEG into CLIP image
+space and has been scored once on the test set.
 
 ## Results so far
 
@@ -22,6 +23,14 @@ compared on the training data. No results on the test set yet.
   repetitions and falls behind as averaging leaves fewer examples. These come
   from one split of 100 validation images, so the 95% interval of 14% spans
   8.5–22%.
+
+- **Contrastive decoding** ([details](docs/contrastive.md)): picking the seen
+  image among the 200 test images, of concepts never trained on, from EEG
+  averaged over 80 repetitions (chance 0.5% top-1, 2.5% top-5). A two-layer
+  network trained with CLIP's contrastive loss reaches 13.0% top-1 and 45.0%
+  top-5 for sub-01, and 19.5% and 56.0% for sub-08. The same network trained
+  on shuffled image pairs stays at chance (0.0% and 2.0%). Each figure comes
+  from 200 test images, so the 95% interval of 19.5% spans 14.6–25.5%.
 
 ## Setup
 

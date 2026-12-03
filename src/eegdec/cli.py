@@ -10,6 +10,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 from eegdec.config import ConfigError, PathsConfig, ThingsEEG2Config, load_config
 from eegdec.data import things_eeg2
@@ -122,6 +123,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     _add_contrastive_options(scored, "scoring")
     scored.set_defaults(handler=_evaluate_contrastive)
+    curve = evaluate_commands.add_parser(
+        "repetitions",
+        help="test accuracy of a contrastive run against repetitions averaged",
+    )
+    _add_contrastive_options(curve, "scoring")
+    curve.set_defaults(handler=_repetition_curve)
     return parser
 
 
@@ -383,21 +390,8 @@ def _evaluate_contrastive(args: argparse.Namespace) -> int:
 
     paths = PathsConfig.from_env()
     config = load_config(args.config, contrastive.ContrastiveConfig)
-    data_config = load_config(args.data_config, ThingsEEG2Config)
-    manifest = load_config(args.manifest, Manifest)
     subject = f"sub-{args.subject:02d}"
-    start = time.perf_counter()
-    split = load_things_eeg2(
-        subject=args.subject,
-        partition="test",
-        config=data_config,
-        data_root=_data_root(paths),
-        manifest=manifest,
-    )
-    image_vectors = embeddings.load_embeddings(
-        paths.cache_root, embeddings.CLIP_VIT_L_14, "test", split.image_ids
-    )
-    _report(f"loaded the test EEG of {subject} and its image embeddings", start)
+    split, image_vectors = _test_partition(args, paths)
     run_dir = _contrastive_run_dir(paths, args)
     report = contrastive.evaluate_run(
         run_dir,
@@ -416,6 +410,64 @@ def _evaluate_contrastive(args: argparse.Namespace) -> int:
     )
     print(f"wrote {run_dir / contrastive.TEST_REPORT}")
     return 0
+
+
+def _repetition_curve(args: argparse.Namespace) -> int:
+    from eegdec import contrastive
+    from eegdec import image_embeddings as embeddings
+
+    paths = PathsConfig.from_env()
+    config = load_config(args.config, contrastive.ContrastiveConfig)
+    subject = f"sub-{args.subject:02d}"
+    split, image_vectors = _test_partition(args, paths)
+    run_dir = _contrastive_run_dir(paths, args)
+    report = contrastive.repetition_curve_run(
+        run_dir,
+        split,
+        image_vectors,
+        config,
+        device=embeddings.pick_device(args.device),
+    )
+    print(
+        f"{subject}: {report['n_way']}-way test accuracy against repetitions "
+        f"averaged (chance {report['chance_top1']:.1%} and "
+        f"{report['chance_top5']:.1%}), encoder of epoch "
+        f"{report['checkpoint']['epoch']}"
+    )
+    # A Markdown table, ready for the documentation.
+    print("| Repetitions | Groups | Top-1 | Top-5 |")
+    print("|---:|---:|---:|---:|")
+    for point in report["curve"]:
+        print(
+            f"| {point['repetitions']} | {point['groups']} | {point['top1']:.1%} "
+            f"| {point['top5']:.1%} |"
+        )
+    print(f"wrote {run_dir / contrastive.CURVE_REPORT}")
+    return 0
+
+
+def _test_partition(
+    args: argparse.Namespace, paths: PathsConfig
+) -> tuple[things_eeg2.EEGSplit, Any]:
+    """A participant's test EEG and the CLIP vectors of its images."""
+    from eegdec import image_embeddings as embeddings
+
+    data_config = load_config(args.data_config, ThingsEEG2Config)
+    manifest = load_config(args.manifest, Manifest)
+    start = time.perf_counter()
+    split = load_things_eeg2(
+        subject=args.subject,
+        partition="test",
+        config=data_config,
+        data_root=_data_root(paths),
+        manifest=manifest,
+    )
+    image_vectors = embeddings.load_embeddings(
+        paths.cache_root, embeddings.CLIP_VIT_L_14, "test", split.image_ids
+    )
+    subject = f"sub-{args.subject:02d}"
+    _report(f"loaded the test EEG of {subject} and its image embeddings", start)
+    return split, image_vectors
 
 
 def _contrastive_run_dir(paths: PathsConfig, args: argparse.Namespace) -> Path:

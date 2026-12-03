@@ -10,8 +10,8 @@ commands that start the work.
 | Where | What |
 |---|---|
 | Local machine | git, ruff, mypy, the unit tests, `modal run` |
-| Modal, CPU | downloading THINGS-EEG2 from OSF, checking it against `datasets.lock.yaml`; packing the images for the image encoder |
-| Modal, L4 GPU | CLIP ViT-L/14 image embeddings of the packed images |
+| Modal, CPU | downloading THINGS-EEG2 from OSF, checking it against `datasets.lock.yaml`; packing the images for the image encoder; scoring trained encoders on the test partition |
+| Modal, L4 GPU | CLIP ViT-L/14 image embeddings of the packed images; training the contrastive encoders |
 
 The app is defined in [`src/eegdec/cloud.py`](../src/eegdec/cloud.py). Its
 container installs the same pinned `requirements/dev.lock` and Python 3.12.16
@@ -76,6 +76,9 @@ Run from the repository root, because the container is built from files in it:
 ```bash
 modal run -m eegdec.cloud                  # fetch, pack, embed and check, in order
 modal run -m eegdec.cloud --task fetch     # or one task: fetch, pack, embed, check
+modal run --detach -m eegdec.cloud --task train --subject 8
+modal run -m eegdec.cloud --task evaluate --subject 8
+modal run -m eegdec.cloud --task curve --subject 8
 ```
 
 - **fetch** finds each file through OSF's public API by name, downloads only
@@ -96,6 +99,18 @@ modal run -m eegdec.cloud --task fetch     # or one task: fetch, pack, embed, ch
   normalization run on the GPU and give exactly the input of CLIP's full
   transform. It prints how long loading, getting the weights and building the
   model took, then a line every 256 images embedded.
+- **train** runs `eegdec train contrastive --device cuda` on an L4 for one
+  participant (`--subject`) and config (`--config`, a path inside the
+  repository, by default `configs/contrastive/mlp.yaml`). The run goes to
+  `/runs/contrastive/<config name>/sub-NN`. The Volume is committed after
+  every epoch, so a preempted run resumes after its last finished epoch.
+- **evaluate** runs `eegdec evaluate contrastive` on 2 CPU cores. It scores
+  a finished run's `best.pt` once on the test partition and writes
+  `test.json` into the run folder.
+- **curve** runs `eegdec evaluate repetitions` on 2 CPU cores. It scores the
+  same encoder with 1, 2, 5, 10, 20, 40 and 80 repetitions averaged, prints
+  the curve as a Markdown table and writes `repetitions.json`, with each test
+  image's rank, into the run folder.
 - **check** prints each embedding table's shape and norms, and how many
   training images have a nearest neighbor of their own concept.
 
@@ -127,6 +142,10 @@ modal volume delete eeg-image-decoding
 ```
 
 ## Cost
+
+A 50-epoch training run of the MLP encoder takes under two minutes of L4
+time, about $0.02; scoring a run on the test partition takes seconds of CPU
+time, well under $0.01.
 
 Modal bills per second. In November 2026 its pricing page listed an L4 GPU at
 $0.000222 per second (about $0.80 per hour), with CPU and memory billed
