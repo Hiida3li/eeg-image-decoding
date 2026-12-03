@@ -1,0 +1,20 @@
+# A NICE-style temporal-spatial convolutional encoder (Song et al., 2024),
+# trained exactly like configs/contrastive/mlp.yaml, so that only the encoder
+# differs. NICE itself used all 63 channels at 250 Hz from 0 to 1,000 ms and
+# trained on averaged repetitions; here the encoder sees single trials of the
+# 17-channel, 100 Hz release from -200 to 790 ms.
+encoder: tsconv
+seed: 0
+validation_concepts: 200
+# 40 filters; a 100 ms temporal kernel; mean pooling over 200 ms every 20 ms;
+# one spatial filter across all 17 channels. These are the config's defaults.
+filters: 40
+temporal_kernel: 10
+pool: 20
+pool_stride: 2
+# NICE's dropout, in the convolution and in the projection head.
+dropout: 0.5
+batch_size: 256
+epochs: 50
+learning_rate: 0.0003
+weight_decay: 0.01

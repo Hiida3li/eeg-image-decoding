@@ -28,19 +28,20 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, Self
 
 import numpy as np
 import numpy.typing as npt
 import torch
 import torch.nn.functional as F  # noqa: N812 - the usual PyTorch alias
-from pydantic import Field
+from pydantic import Field, model_validator
 from torch import Tensor, nn
 
 from eegdec.config import ConfigError, FrozenConfig
 from eegdec.data.manifest import sha256_file
 from eegdec.data.splits import hash_key, select
 from eegdec.data.things_eeg2 import EEGSplit
+from eegdec.encoders import TSConvEncoder
 
 FloatArray = npt.NDArray[np.float32]
 IndexArray = npt.NDArray[np.intp]
@@ -369,12 +370,20 @@ def repetition_curve(
     return curve
 
 
+TSCONV_SETTINGS = frozenset({"filters", "temporal_kernel", "pool", "pool_stride"})
+
+
 class ContrastiveConfig(FrozenConfig):
-    """Encoder size, optimizer and the concepts held out for validation."""
+    """Encoder, optimizer and the concepts held out for validation.
+
+    Settings left at their defaults are not recorded with a run, so adding a
+    setting with a default never changes the record of an earlier run.
+    """
 
     seed: int
     validation_concepts: int = Field(ge=2)
-    hidden: int = Field(ge=1)
+    # The MLP's hidden width; the other encoders have no such setting.
+    hidden: int | None = Field(default=None, ge=1)
     dropout: float = Field(ge=0, lt=1)
     batch_size: int = Field(ge=2)
     epochs: int = Field(ge=1)
@@ -382,6 +391,34 @@ class ContrastiveConfig(FrozenConfig):
     weight_decay: float = Field(ge=0)
     # A control: train every fitting image against another image's vector.
     shuffle_targets: bool = False
+    encoder: Literal["mlp", "tsconv"] = "mlp"
+    # The temporal-spatial convolution (`eegdec.encoders.TSConvEncoder`):
+    # NICE's 40 filters, and its kernels of 25 and 51 samples with stride 5 at
+    # 250 Hz, rescaled to about the same durations at 100 Hz: 100 ms, 200 ms
+    # and 20 ms. On 100 time points that leaves 36, so 1,440 features, as in
+    # NICE.
+    filters: int = Field(default=40, ge=1)
+    temporal_kernel: int = Field(default=10, ge=1)
+    pool: int = Field(default=20, ge=1)
+    pool_stride: int = Field(default=2, ge=1)
+
+    @model_validator(mode="after")
+    def _settings_fit_the_encoder(self) -> Self:
+        if self.encoder == "mlp" and self.hidden is None:
+            raise ValueError("the mlp encoder needs hidden")
+        if self.encoder != "mlp" and self.hidden is not None:
+            raise ValueError(f"hidden is a setting of the mlp, not of {self.encoder}")
+        fields = type(self).model_fields
+        stray = sorted(
+            name
+            for name in TSCONV_SETTINGS
+            if getattr(self, name) != fields[name].default
+        )
+        if self.encoder != "tsconv" and stray:
+            raise ValueError(
+                f"{', '.join(stray)}: settings of tsconv, not of {self.encoder}"
+            )
+        return self
 
 
 @dataclass(frozen=True)
@@ -440,7 +477,7 @@ def train_contrastive(
     log: Callable[[str], None],
     after_checkpoint: Callable[[], None] | None = None,
 ) -> TrainingResult:
-    """Train an MLP encoder on one participant's training partition.
+    """Train the config's encoder on one participant's training partition.
 
     `image_vectors` holds the unit CLIP vector of every row of `split`. The
     run folder receives `last.pt` (everything needed to resume), `best.pt`
@@ -648,6 +685,18 @@ def build_encoder(
     config: ContrastiveConfig, mean: Tensor, scale: Tensor, *, dim: int
 ) -> nn.Module:
     """The encoder a config describes, for EEG shaped like `mean`."""
+    if config.encoder == "tsconv":
+        return TSConvEncoder(
+            mean,
+            scale,
+            dim=dim,
+            dropout=config.dropout,
+            filters=config.filters,
+            temporal_kernel=config.temporal_kernel,
+            pool=config.pool,
+            pool_stride=config.pool_stride,
+        )
+    assert config.hidden is not None  # the config's validator ensures it
     return MLPEncoder(
         mean, scale, hidden=config.hidden, dim=dim, dropout=config.dropout
     )
