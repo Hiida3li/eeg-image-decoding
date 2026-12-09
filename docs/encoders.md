@@ -88,6 +88,10 @@ built in along time and across channels helps with this little data.
 ## Caveats
 
 - Two participants, one seed, one setting per encoder; nothing was tuned.
+- Each comparison runs four paired tests (two participants, top-1 and
+  top-5). A single p just under 0.05 would not survive a Bonferroni
+  correction (0.05 / 4 = 0.0125), so such a difference is suggestive, not
+  established; a third participant or more seeds would settle it.
 - Each test figure comes from 200 images; the paired test is the fair
   comparison, and it can only detect large differences.
 - The convolution's kernels are rescaled from NICE's, not tuned for this data.
