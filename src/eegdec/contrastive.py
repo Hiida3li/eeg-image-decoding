@@ -41,7 +41,7 @@ from eegdec.config import ConfigError, FrozenConfig
 from eegdec.data.manifest import sha256_file
 from eegdec.data.splits import hash_key, select
 from eegdec.data.things_eeg2 import EEGSplit
-from eegdec.encoders import TSConvEncoder
+from eegdec.encoders import TransformerEncoder, TSConvEncoder
 
 FloatArray = npt.NDArray[np.float32]
 IndexArray = npt.NDArray[np.intp]
@@ -371,6 +371,9 @@ def repetition_curve(
 
 
 TSCONV_SETTINGS = frozenset({"filters", "temporal_kernel", "pool", "pool_stride"})
+TRANSFORMER_SETTINGS = frozenset({"patch", "width", "depth", "heads"})
+# The settings that belong to one encoder only.
+ENCODER_SETTINGS = {"tsconv": TSCONV_SETTINGS, "transformer": TRANSFORMER_SETTINGS}
 
 
 class ContrastiveConfig(FrozenConfig):
@@ -391,7 +394,7 @@ class ContrastiveConfig(FrozenConfig):
     weight_decay: float = Field(ge=0)
     # A control: train every fitting image against another image's vector.
     shuffle_targets: bool = False
-    encoder: Literal["mlp", "tsconv"] = "mlp"
+    encoder: Literal["mlp", "tsconv", "transformer"] = "mlp"
     # The temporal-spatial convolution (`eegdec.encoders.TSConvEncoder`):
     # NICE's 40 filters, and its kernels of 25 and 51 samples with stride 5 at
     # 250 Hz, rescaled to about the same durations at 100 Hz: 100 ms, 200 ms
@@ -401,6 +404,13 @@ class ContrastiveConfig(FrozenConfig):
     temporal_kernel: int = Field(default=10, ge=1)
     pool: int = Field(default=20, ge=1)
     pool_stride: int = Field(default=2, ge=1)
+    # The Transformer (`eegdec.encoders.TransformerEncoder`): patches of 10
+    # time points (100 ms) over all channels, 4 pre-norm layers of width 128
+    # with 4 attention heads.
+    patch: int = Field(default=10, ge=1)
+    width: int = Field(default=128, ge=1)
+    depth: int = Field(default=4, ge=1)
+    heads: int = Field(default=4, ge=1)
 
     @model_validator(mode="after")
     def _settings_fit_the_encoder(self) -> Self:
@@ -409,15 +419,14 @@ class ContrastiveConfig(FrozenConfig):
         if self.encoder != "mlp" and self.hidden is not None:
             raise ValueError(f"hidden is a setting of the mlp, not of {self.encoder}")
         fields = type(self).model_fields
-        stray = sorted(
-            name
-            for name in TSCONV_SETTINGS
-            if getattr(self, name) != fields[name].default
-        )
-        if self.encoder != "tsconv" and stray:
-            raise ValueError(
-                f"{', '.join(stray)}: settings of tsconv, not of {self.encoder}"
+        for owner, names in ENCODER_SETTINGS.items():
+            stray = sorted(
+                name for name in names if getattr(self, name) != fields[name].default
             )
+            if self.encoder != owner and stray:
+                raise ValueError(
+                    f"{', '.join(stray)}: settings of {owner}, not of {self.encoder}"
+                )
         return self
 
 
@@ -695,6 +704,17 @@ def build_encoder(
             temporal_kernel=config.temporal_kernel,
             pool=config.pool,
             pool_stride=config.pool_stride,
+        )
+    if config.encoder == "transformer":
+        return TransformerEncoder(
+            mean,
+            scale,
+            dim=dim,
+            dropout=config.dropout,
+            patch=config.patch,
+            width=config.width,
+            depth=config.depth,
+            heads=config.heads,
         )
     assert config.hidden is not None  # the config's validator ensures it
     return MLPEncoder(

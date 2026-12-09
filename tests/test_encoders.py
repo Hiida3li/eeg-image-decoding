@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from eegdec.encoders import TSConvEncoder, tsconv_length
+from eegdec.encoders import TransformerEncoder, TSConvEncoder, tsconv_length
 
 SETTINGS = {"filters": 6, "temporal_kernel": 3, "pool": 4, "pool_stride": 2}
 
@@ -81,3 +81,66 @@ def test_the_encoder_rejects_mismatched_statistics() -> None:
         TSConvEncoder(
             torch.zeros(5, 20), torch.ones(5, 21), dim=8, dropout=0.0, **SETTINGS
         )
+
+
+def transformer(
+    channels: int = 5, times: int = 20, **kwargs: int
+) -> TransformerEncoder:
+    torch.manual_seed(0)
+    settings = {"patch": 4, "width": 8, "depth": 2, "heads": 2} | kwargs
+    return TransformerEncoder(
+        torch.randn(channels, times),
+        torch.rand(channels, times) + 0.5,
+        dim=8,
+        dropout=0.0,
+        **settings,
+    )
+
+
+def test_the_transformer_gives_unit_vectors() -> None:
+    model = transformer().eval()
+    vectors = model(torch.randn(7, 5, 20))
+    assert vectors.shape == (7, 8)
+    torch.testing.assert_close(vectors.norm(dim=1), torch.ones(7))
+    assert model.n_tokens == 5
+
+
+def test_each_patch_holds_one_time_window_of_every_channel() -> None:
+    model = transformer()
+    eeg = torch.randn(2, 5, 20)
+    patches = model.patches(eeg)
+    assert patches.shape == (2, 5, 20)
+    standardized = (eeg - model.mean) / model.scale
+    torch.testing.assert_close(patches[:, 2].reshape(2, 5, 4), standardized[:, :, 8:12])
+
+
+def test_every_patch_reaches_the_output() -> None:
+    model = transformer().eval()
+    eeg = torch.randn(1, 5, 20)
+    for window in (slice(0, 4), slice(16, 20)):
+        changed = eeg.clone()
+        changed[:, :, window] += 1.0
+        assert not torch.allclose(model(changed), model(eeg))
+
+
+def test_the_order_of_the_patches_matters() -> None:
+    # Without positions, attention and the mean over tokens ignore the order.
+    model = transformer().eval()
+    model.mean.zero_()
+    model.scale.fill_(1.0)
+    eeg = torch.randn(1, 5, 20)
+    swapped = torch.cat([eeg[:, :, 4:8], eeg[:, :, 0:4], eeg[:, :, 8:]], dim=2)
+    assert not torch.allclose(model(swapped), model(eeg))
+
+
+def test_trials_do_not_attend_to_each_other() -> None:
+    model = transformer().eval()
+    eeg = torch.randn(4, 5, 20)
+    torch.testing.assert_close(model(eeg)[:1], model(eeg[:1]))
+
+
+def test_the_transformer_rejects_shapes_it_cannot_split() -> None:
+    with pytest.raises(ValueError, match="patches of 3"):
+        transformer(patch=3)
+    with pytest.raises(ValueError, match="3 heads"):
+        transformer(heads=3)
