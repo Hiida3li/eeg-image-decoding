@@ -292,3 +292,17 @@ considered, and why. Newest entries go at the bottom.
 - **Reason:** both encoders rank the same 200 images, so pairing removes each
   image's difficulty from the comparison; it detects differences that
   overlapping intervals hide.
+
+## A Transformer over time patches, with the usual dropout
+
+- **Decision:** `TransformerEncoder` cuts a trial into ten 100 ms patches
+  over all channels, embeds them as tokens with learned positions, relates
+  them with four pre-norm layers of width 128 and four heads, and averages the
+  tokens. It trains like the MLP, but with dropout 0.1.
+- **Alternatives:** one token per channel instead of per time window; a
+  classification token instead of the average; the MLP's dropout of 0.5.
+- **Reason:** time windows are where the image information changes (it peaks
+  around 110 ms), so tokens over time let attention relate early and late
+  responses. Averaging the tokens has nothing extra to learn. Dropout 0.5 in
+  every attention and feed-forward layer would cripple a small Transformer;
+  0.1 is the setting it was designed with.
