@@ -1,0 +1,22 @@
+# Masked patch pretraining of the Transformer's trunk (eegdec.pretrain), on
+# the training EEG of both participants, without images: half of each trial's
+# ten 100 ms patches are hidden and reconstructed from the other half.
+seed: 0
+# The 200 concepts that the contrastive configs hold out for validation, chosen
+# with the same seed, never reach pretraining; nor does the test partition.
+validation_concepts: 200
+subjects: [1, 8]
+# 100 more concepts are left out, to measure reconstruction on unseen EEG.
+check_concepts: 100
+mask_ratio: 0.5
+# The Transformer of configs/contrastive/transformer.yaml.
+patch: 10
+width: 128
+depth: 4
+heads: 4
+dropout: 0.1
+batch_size: 256
+# All 50 epochs are kept: nothing is chosen by the check loss.
+epochs: 50
+learning_rate: 0.0003
+weight_decay: 0.01

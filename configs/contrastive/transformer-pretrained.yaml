@@ -1,0 +1,15 @@
+# configs/contrastive/transformer.yaml, starting from the trunk that
+# configs/pretrain/masked.yaml pretrained. Only the starting weights differ.
+encoder: transformer
+pretrained: masked
+seed: 0
+validation_concepts: 200
+patch: 10
+width: 128
+depth: 4
+heads: 4
+dropout: 0.1
+batch_size: 256
+epochs: 50
+learning_rate: 0.0003
+weight_decay: 0.01
