@@ -6,6 +6,7 @@ vectors in CLIP's image space, so `eegdec.contrastive` trains, saves and
 scores them all the same way.
 """
 
+import torch
 import torch.nn.functional as F  # noqa: N812 - the usual PyTorch alias
 from torch import Tensor, nn
 
@@ -89,3 +90,83 @@ class TSConvEncoder(nn.Module):
         projected = self.project(self.features(standardized))
         features: Tensor = self.norm(projected + self.residual(projected))
         return F.normalize(features, dim=-1)
+
+
+class TransformerEncoder(nn.Module):
+    """Self-attention over time patches of the EEG.
+
+    The standardized trial is cut into `times // patch` patches of `patch`
+    time points, each spanning all channels. A linear layer embeds each patch
+    as a token of `width` values, a learned position is added, and `depth`
+    pre-norm Transformer layers with `heads` attention heads relate the
+    tokens. The mean of the final tokens is projected to `dim` and scaled to
+    unit length.
+
+    `patches` and `encode` are exposed separately so that self-supervised
+    pretraining can hide some tokens between them.
+    """
+
+    mean: Tensor
+    scale: Tensor
+
+    def __init__(
+        self,
+        mean: Tensor,
+        scale: Tensor,
+        *,
+        dim: int,
+        dropout: float,
+        patch: int,
+        width: int,
+        depth: int,
+        heads: int,
+    ) -> None:
+        """Layers for EEG shaped like `mean` (channels x times)."""
+        super().__init__()
+        if mean.shape != scale.shape or mean.ndim != 2:
+            raise ValueError(
+                f"mean {tuple(mean.shape)} and scale {tuple(scale.shape)} must "
+                "both be channels x times"
+            )
+        channels, times = mean.shape
+        if times % patch:
+            raise ValueError(
+                f"{times} time points do not split into patches of {patch}"
+            )
+        if width % heads:
+            raise ValueError(f"a width of {width} does not split into {heads} heads")
+        self.patch = patch
+        self.n_tokens = times // patch
+        self.register_buffer("mean", mean.detach().clone().float())
+        self.register_buffer("scale", scale.detach().clone().float())
+        self.embed = nn.Linear(channels * patch, width)
+        self.position = nn.Parameter(torch.randn(self.n_tokens, width) * 0.02)
+        layer = nn.TransformerEncoderLayer(
+            width,
+            heads,
+            dim_feedforward=4 * width,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.blocks = nn.TransformerEncoder(layer, depth, enable_nested_tensor=False)
+        self.norm = nn.LayerNorm(width)
+        self.head = nn.Linear(width, dim)
+
+    def patches(self, eeg: Tensor) -> Tensor:
+        """Standardized trials as patches: trials x tokens x (channels * patch)."""
+        standardized = (eeg - self.mean) / self.scale
+        trials, channels, _ = standardized.shape
+        split = standardized.reshape(trials, channels, self.n_tokens, self.patch)
+        return split.permute(0, 2, 1, 3).reshape(trials, self.n_tokens, -1)
+
+    def encode(self, tokens: Tensor) -> Tensor:
+        """Final token states (trials x tokens x width) from embedded tokens."""
+        states: Tensor = self.norm(self.blocks(tokens + self.position))
+        return states
+
+    def forward(self, eeg: Tensor) -> Tensor:
+        """Unit vectors (trials x dim) for EEG trials (trials x channels x times)."""
+        states = self.encode(self.embed(self.patches(eeg)))
+        return F.normalize(self.head(states.mean(dim=1)), dim=-1)

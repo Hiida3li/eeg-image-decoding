@@ -1,0 +1,17 @@
+# A Transformer encoder over time patches, trained like
+# configs/contrastive/mlp.yaml except for dropout: 0.1, the usual Transformer
+# setting, instead of the MLP's 0.5.
+encoder: transformer
+seed: 0
+validation_concepts: 200
+# 10 patches of 100 ms over all 17 channels; 4 pre-norm layers of width 128
+# with 4 attention heads. These are the config's defaults.
+patch: 10
+width: 128
+depth: 4
+heads: 4
+dropout: 0.1
+batch_size: 256
+epochs: 50
+learning_rate: 0.0003
+weight_decay: 0.01

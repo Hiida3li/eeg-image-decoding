@@ -104,6 +104,73 @@ modal run -m eegdec.cloud --task evaluate --subject 1 --config configs/contrasti
 modal run -m eegdec.cloud --task curve --subject 1 --config configs/contrastive/tsconv.yaml
 ```
 
+## A Transformer over time patches
+
+`eegdec.encoders.TransformerEncoder`, with
+[`configs/contrastive/transformer.yaml`](../configs/contrastive/transformer.yaml):
+
+1. Standardize every channel and time point, as for the other encoders.
+2. Cut the trial into 10 patches of 10 time points (100 ms), each spanning all
+   17 channels, and embed each patch linearly as a token of 128 values.
+3. Add a learned position to each token, and relate the tokens with 4
+   pre-norm Transformer layers of 4 attention heads (feed-forward width 512,
+   GELU).
+4. Average the 10 final tokens, project the average to 768 and scale it to
+   unit length.
+
+About 0.9 million weights. It trains like the MLP except for dropout, 0.1,
+the usual Transformer setting, instead of 0.5.
+
+| Encoder | Participant | Best epoch | Validation top-1 | Validation top-5 | Validation top-1 at epoch 50 | Test top-1 | Test top-5 |
+|---|---|---:|---:|---:|---:|---|---|
+| Transformer | sub-01 | 18 | 11.1% | 30.5% | 6.4% | 11.5% (7.8–16.7) | 35.5% (29.2–42.3) |
+| Transformer | sub-08 | 18 | 16.0% | 40.1% | 11.8% | 14.0% (9.9–19.5) | 35.5% (29.2–42.3) |
+
+Paired against the other encoders on the same 200 test images (McNemar's
+exact test):
+
+| Participant | Against | Measure | Right only with the Transformer | Right only with the other | p |
+|---|---|---|---:|---:|---:|
+| sub-01 | MLP | top-1 | 15 | 18 | 0.73 |
+| sub-01 | MLP | top-5 | 17 | 36 | 0.01 |
+| sub-01 | TSConv | top-1 | 15 | 21 | 0.41 |
+| sub-01 | TSConv | top-5 | 25 | 36 | 0.20 |
+| sub-08 | MLP | top-1 | 11 | 22 | 0.08 |
+| sub-08 | MLP | top-5 | 9 | 50 | 0.00 |
+| sub-08 | TSConv | top-1 | 11 | 35 | 0.00 |
+| sub-08 | TSConv | top-5 | 9 | 49 | 0.00 |
+
+The Transformer's accuracy against repetitions averaged:
+
+| Repetitions | sub-01 top-1 | sub-01 top-5 | sub-08 top-1 | sub-08 top-5 |
+|---:|---:|---:|---:|---:|
+| 1 | 4.4% | 15.3% | 7.3% | 23.4% |
+| 2 | 6.2% | 20.7% | 10.2% | 29.8% |
+| 5 | 8.3% | 26.2% | 12.4% | 35.2% |
+| 10 | 9.8% | 30.4% | 12.6% | 36.3% |
+| 20 | 10.5% | 32.1% | 13.4% | 35.1% |
+| 40 | 10.7% | 37.7% | 14.5% | 34.5% |
+| 80 | 11.5% | 35.5% | 14.0% | 35.5% |
+
+| Expectation, written before the runs | Observed |
+|---|---|
+| No gain over the MLP: the Transformer's test top-1 at most 2 points above the MLP's, for both participants | Right |
+| No difference from the MLP detectable on 200 images: McNemar's p on top-1 at least 0.05, for both participants | Right |
+| The Transformer overfits more: its validation top-1 falls more from the best epoch to epoch 50 than the MLP's, for both participants | Right |
+| sub-08 decodes better than sub-01 with the Transformer as well | Right |
+
+With 200 test images the Transformer and the MLP cannot be told apart:
+neither is better for both participants with a paired test below 0.05.
+
+At top-5 the gap is clearer. The Transformer ranks the right image among its
+top five less often than the MLP for both participants (sub-08: 9 images
+against 50, p < 0.001; sub-01: 17 against 36, p = 0.013), and less often
+than the convolution for sub-08 at both top-1 and top-5 (p < 0.001). With
+four paired tests per comparison, sub-08's differences survive a Bonferroni
+correction (0.0125); sub-01's top-5 difference against the MLP falls just
+short of it. The Transformer overfits: its validation top-1 falls from
+11.1% and 16.0% at epoch 18 to 6.4% and 11.8% at epoch 50.
+
 ## References
 
 - Song, Y., Liu, B., Li, X., Shi, N., Wang, Y. and Gao, X. (2024). Decoding

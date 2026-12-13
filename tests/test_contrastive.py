@@ -40,7 +40,7 @@ from eegdec.contrastive import (
     validation_accuracy,
 )
 from eegdec.data.things_eeg2 import EEGSplit
-from eegdec.encoders import TSConvEncoder
+from eegdec.encoders import TransformerEncoder, TSConvEncoder
 
 CPU = torch.device("cpu")
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1147,3 +1147,86 @@ def test_a_convolutional_run_learns_resumes_and_scores(tmp_path: Path) -> None:
     assert report["checkpoint"]["epoch"] == straight.best["epoch"]
     with pytest.raises(ConfigError, match="other settings"):
         evaluate_run(tmp_path / "a", test_split, vectors[rows], SMALL, device=CPU)
+
+
+# A Transformer small enough for 3 channels x 4 time points: two tokens.
+SMALL_TRANSFORMER = ContrastiveConfig(
+    seed=0,
+    validation_concepts=5,
+    dropout=0.1,
+    batch_size=16,
+    epochs=12,
+    learning_rate=0.003,
+    weight_decay=0.001,
+    encoder="transformer",
+    patch=2,
+    width=8,
+    depth=1,
+    heads=2,
+)
+
+
+def test_the_shipped_transformer_config_records_its_settings() -> None:
+    config = load_config(
+        REPO_ROOT / "configs" / "contrastive" / "transformer.yaml", ContrastiveConfig
+    )
+    assert config.model_dump(mode="json", exclude_defaults=True) == {
+        "seed": 0,
+        "validation_concepts": 200,
+        "dropout": 0.1,
+        "batch_size": 256,
+        "epochs": 50,
+        "learning_rate": 0.0003,
+        "weight_decay": 0.01,
+        "encoder": "transformer",
+    }
+
+
+@pytest.mark.parametrize(
+    ("base", "settings", "message"),
+    [
+        (SMALL, {"width": 64}, "settings of transformer, not of mlp"),
+        (SMALL_TSCONV, {"depth": 2}, "settings of transformer, not of tsconv"),
+        (SMALL_TRANSFORMER, {"pool": 3}, "settings of tsconv, not of transformer"),
+        (SMALL_TRANSFORMER, {"hidden": 16}, "hidden is a setting of the mlp"),
+    ],
+)
+def test_settings_belong_to_their_encoder(
+    base: ContrastiveConfig, settings: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        ContrastiveConfig.model_validate(base.model_dump() | settings)
+
+
+def test_a_transformer_run_learns_resumes_and_scores(tmp_path: Path) -> None:
+    split, vectors = learnable_split()
+    config = SMALL_TRANSFORMER.model_copy(update={"epochs": 4})
+    model = build_encoder(config, torch.zeros(3, 4), torch.ones(3, 4), dim=8)
+    assert isinstance(model, TransformerEncoder)
+    assert ContrastiveConfig.model_validate(config.model_dump()) == config
+    straight = train_contrastive(
+        split, vectors, config, run_dir=tmp_path / "a", device=CPU, log=lambda _: None
+    )
+    assert straight.best["top1"] >= 0.6, "the encoder should beat 20% chance"
+
+    def stop_after_one() -> None:
+        raise PreemptedError
+
+    with pytest.raises(PreemptedError):
+        train_contrastive(
+            split,
+            vectors,
+            config,
+            run_dir=tmp_path / "b",
+            device=CPU,
+            log=lambda _: None,
+            after_checkpoint=stop_after_one,
+        )
+    resumed = train_contrastive(
+        split, vectors, config, run_dir=tmp_path / "b", device=CPU, log=lambda _: None
+    )
+    assert without_times(resumed.history) == without_times(straight.history)
+    test_split, rows = held_out_partition(split, config)
+    report = evaluate_run(tmp_path / "a", test_split, vectors[rows], config, device=CPU)
+    assert report["config"]["encoder"] == "transformer"
+    assert report["checkpoint"]["epoch"] == straight.best["epoch"]
