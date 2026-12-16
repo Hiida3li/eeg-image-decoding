@@ -171,9 +171,85 @@ correction (0.0125); sub-01's top-5 difference against the MLP falls just
 short of it. The Transformer overfits: its validation top-1 falls from
 11.1% and 16.0% at epoch 18 to 6.4% and 11.8% at epoch 50.
 
+## Self-supervised pretraining of the Transformer
+
+`eegdec.pretrain`, with
+[`configs/pretrain/masked.yaml`](../configs/pretrain/masked.yaml), then
+[`configs/contrastive/transformer-pretrained.yaml`](../configs/contrastive/transformer-pretrained.yaml):
+
+1. Pool the training EEG of both participants, each standardized with its
+   own fitting trials: 108,320 single trials, about 30 hours of EEG,
+   and no images. The 200 validation concepts never reach pretraining and the
+   test partition is never read; 100 more concepts (8,000 trials) are
+   left out to check reconstruction.
+2. Hide 5 of each trial's 10 patches behind one learned mask
+   token, chosen at random for every trial and epoch.
+3. Train the Transformer of the previous section, with a linear decoder, to
+   reconstruct the hidden patches' standardized EEG (mean squared error on
+   the hidden patches only), for 50 epochs.
+4. Keep the trunk, every weight but the standardization and the head, and
+   train contrastively from it exactly like the Transformer from scratch:
+   only the starting weights differ. A run refuses a trunk that saw any of
+   its validation concepts.
+
+Predicting zero, the mean of the standardized EEG, gives a loss of
+1.008 on the check trials.
+
+| Pretraining epoch | Training loss | Check loss |
+|---:|---:|---:|
+| 1 | 0.868 | 0.811 |
+| 5 | 0.724 | 0.696 |
+| 10 | 0.659 | 0.636 |
+| 25 | 0.613 | 0.594 |
+| 50 | 0.584 | 0.572 |
+
+| Start | Participant | Best epoch | Validation top-1 | Validation top-5 | Validation top-1 at epoch 50 | Test top-1 | Test top-5 |
+|---|---|---:|---:|---:|---:|---|---|
+| From scratch | sub-01 | 18 | 11.1% | 30.5% | 6.4% | 11.5% (7.8–16.7) | 35.5% (29.2–42.3) |
+| Pretrained | sub-01 | 15 | 11.2% | 31.5% | 8.7% | 13.5% (9.4–18.9) | 34.0% (27.8–40.8) |
+| From scratch | sub-08 | 18 | 16.0% | 40.1% | 11.8% | 14.0% (9.9–19.5) | 35.5% (29.2–42.3) |
+| Pretrained | sub-08 | 18 | 16.3% | 41.0% | 12.4% | 16.5% (12.0–22.3) | 43.5% (36.8–50.4) |
+
+Paired on the same 200 test images (McNemar's exact test):
+
+| Participant | Measure | Right only when pretrained | Right only from scratch | p |
+|---|---|---:|---:|---:|
+| sub-01 | top-1 | 18 | 14 | 0.597 |
+| sub-01 | top-5 | 33 | 36 | 0.810 |
+| sub-08 | top-1 | 19 | 14 | 0.487 |
+| sub-08 | top-5 | 33 | 17 | 0.033 |
+
+| Expectation, written before the runs | Observed |
+|---|---|
+| Pretraining learns structure: the check loss at the last epoch is at most 0.9 times that of predicting zero | Right |
+| Pretraining does not overfit: the check loss at the last epoch is within 2% of its lowest | Right |
+| No gain in retrieval: the pretrained Transformer's test top-1 at most 2 points above the one from scratch, for both participants | Wrong |
+| No difference detectable on 200 images: McNemar's p on top-1 at least 0.05, for both participants | Right |
+| Pretraining speeds up training: the pretrained run's best epoch comes no later than the one from scratch, for both participants | Right |
+
+Pretraining learned real structure: on concepts it never saw, it
+reconstructs hidden patches with 43% less error than predicting
+zero.
+At top-1 it made no detectable difference: with 200 test images, neither
+start is better for both participants with a paired test below 0.05.
+At top-5 the paired test separates the two starts (sub-08: 33 images right only when pretrained, 17 only from scratch, p 0.033).
+A p between 0.0125 and 0.05 is one of four paired tests, so it is
+suggestive only: it would not survive a Bonferroni correction.
+
+Pretraining saw about 30 hours of EEG from two people, all of it from
+the experiment the decoder is trained on; EEG foundation models such as
+LaBraM pretrain on about 2,500 hours from many datasets (Jiang et al.,
+2024).
+
 ## References
 
 - Song, Y., Liu, B., Li, X., Shi, N., Wang, Y. and Gao, X. (2024). Decoding
   natural images from EEG for object recognition. *ICLR 2024*.
 - McNemar, Q. (1947). Note on the sampling error of the difference between
   correlated proportions or percentages. *Psychometrika* 12, 153–157.
+- Devlin, J., Chang, M.-W., Lee, K. and Toutanova, K. (2019). BERT:
+  pre-training of deep bidirectional transformers for language
+  understanding. *NAACL-HLT 2019*, 4171–4186.
+- Jiang, W.-B., Zhao, L.-M. and Lu, B.-L. (2024). Large brain model for
+  learning generic representations with tremendous EEG data in BCI.
+  *ICLR 2024*.
