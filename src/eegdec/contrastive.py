@@ -20,6 +20,10 @@ A finished run is then scored on the test partition by `evaluate_run`, with
 the encoder that validation chose and nothing tuned on the test.
 `repetition_curve_run` describes the same encoder further: its test accuracy
 against the number of repetitions averaged per query.
+
+A Transformer run can start from a trunk pretrained on unlabeled EEG by
+`eegdec.pretrain` (`ContrastiveConfig.pretrained`); only its starting
+weights change.
 """
 
 import json
@@ -50,6 +54,7 @@ INITIAL_TEMPERATURE = 0.07  # CLIP's starting value
 MAX_LOGIT_SCALE = 100.0  # CLIP never scales cosine similarities beyond this
 TEST_REPORT = "test.json"  # written into the run folder by `evaluate_run`
 CURVE_REPORT = "repetitions.json"  # written by `repetition_curve_run`
+TRUNK_FILE = "trunk.pt"  # written by `eegdec.pretrain`, read by `read_trunk`
 # Repetitions averaged per query on the repetition curve; the partition's own
 # count is always added, so the curve ends at the full average.
 REPETITION_COUNTS = (1, 2, 5, 10, 20, 40, 80)
@@ -371,7 +376,9 @@ def repetition_curve(
 
 
 TSCONV_SETTINGS = frozenset({"filters", "temporal_kernel", "pool", "pool_stride"})
-TRANSFORMER_SETTINGS = frozenset({"patch", "width", "depth", "heads"})
+# The Transformer's shape, which a pretrained trunk must share.
+TRUNK_SETTINGS = ("patch", "width", "depth", "heads")
+TRANSFORMER_SETTINGS = frozenset({*TRUNK_SETTINGS, "pretrained"})
 # The settings that belong to one encoder only.
 ENCODER_SETTINGS = {"tsconv": TSCONV_SETTINGS, "transformer": TRANSFORMER_SETTINGS}
 
@@ -411,6 +418,9 @@ class ContrastiveConfig(FrozenConfig):
     width: int = Field(default=128, ge=1)
     depth: int = Field(default=4, ge=1)
     heads: int = Field(default=4, ge=1)
+    # The name of a pretraining config (configs/pretrain/<name>.yaml) whose
+    # trunk the Transformer starts from; None starts from random weights.
+    pretrained: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]+$")
 
     @model_validator(mode="after")
     def _settings_fit_the_encoder(self) -> Self:
@@ -476,6 +486,65 @@ def make_optimizer(
     )
 
 
+@dataclass(frozen=True)
+class Trunk:
+    """A pretrained Transformer trunk and the concepts it never saw."""
+
+    weights: dict[str, Tensor]
+    settings: dict[str, int]  # the TRUNK_SETTINGS it was pretrained with
+    unseen_concepts: frozenset[str]
+    sha256: str
+
+
+def read_trunk(path: Path) -> Trunk:
+    """The trunk that `eegdec.pretrain` wrote to `path`."""
+    if not path.is_file():
+        raise ConfigError(
+            [
+                f"error: no pretrained trunk at {path}; pretrain it with "
+                "`eegdec train pretrain`"
+            ]
+        )
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    return Trunk(
+        weights=state["weights"],
+        settings=state["settings"],
+        unseen_concepts=frozenset(state["unseen_concepts"]),
+        sha256=sha256_file(path),
+    )
+
+
+def start_from_trunk(
+    encoder: nn.Module,
+    trunk: Trunk,
+    config: ContrastiveConfig,
+    held_out: Sequence[str],
+) -> None:
+    """Load a pretrained trunk into a freshly built Transformer.
+
+    The trunk must have the config's shape, and its pretraining must never
+    have seen a concept that this run holds out for validation; otherwise
+    validation would score EEG the encoder had already learned from.
+    """
+    # The config's validator allows `pretrained` for the Transformer only.
+    assert isinstance(encoder, TransformerEncoder)
+    wanted = {name: getattr(config, name) for name in TRUNK_SETTINGS}
+    if trunk.settings != wanted:
+        raise ConfigError(
+            [f"error: the trunk was pretrained as {trunk.settings}, not as {wanted}"]
+        )
+    seen = sorted(set(held_out) - trunk.unseen_concepts)
+    if seen:
+        raise ConfigError(
+            [
+                f"error: the trunk was pretrained on {len(seen)} of the concepts "
+                "held out for validation; pretrain with the same seed and "
+                "validation_concepts"
+            ]
+        )
+    encoder.load_trunk(trunk.weights)
+
+
 def train_contrastive(
     split: EEGSplit,
     image_vectors: FloatArray,
@@ -485,6 +554,7 @@ def train_contrastive(
     device: torch.device,
     log: Callable[[str], None],
     after_checkpoint: Callable[[], None] | None = None,
+    trunk_path: Path | None = None,
 ) -> TrainingResult:
     """Train the config's encoder on one participant's training partition.
 
@@ -494,11 +564,17 @@ def train_contrastive(
     `after_checkpoint` runs once both are written, for example to commit a
     Modal Volume. A folder that already holds a run with the same settings is
     resumed; one with other settings is an error.
+
+    A config with `pretrained` starts from the trunk at `trunk_path`, and the
+    run records the trunk's SHA-256, so it never resumes from another trunk.
     """
     if len(image_vectors) != len(split.image_ids):
         raise ValueError(
             f"{len(image_vectors)} image vectors for {len(split.image_ids)} images"
         )
+    if (config.pretrained is None) != (trunk_path is None):
+        raise ValueError("a trunk_path is needed exactly when the config is pretrained")
+    trunk = None if trunk_path is None else read_trunk(trunk_path)
     holdout = hold_out_concepts(
         split.image_ids,
         split.concepts,
@@ -507,7 +583,12 @@ def train_contrastive(
     )
     mean, scale = input_statistics(split.eeg[holdout.fit_rows])
     torch.manual_seed(config.seed)
-    encoder = build_encoder(config, mean, scale, dim=image_vectors.shape[1]).to(device)
+    encoder = build_encoder(config, mean, scale, dim=image_vectors.shape[1])
+    if trunk is not None:
+        start_from_trunk(encoder, trunk, config, holdout.concepts)
+        log(f"starting from the pretrained trunk {trunk_path}")
+    encoder = encoder.to(device)
+    trunk_sha256 = None if trunk is None else trunk.sha256
     loss = ContrastiveLoss().to(device)
     optimizer = make_optimizer(encoder, loss, config)
     settings = _settings(config)
@@ -523,6 +604,13 @@ def train_contrastive(
                 [
                     f"error: {run_dir} holds a run with other settings; delete it "
                     "or give the changed config a new name"
+                ]
+            )
+        if state.get("trunk") != trunk_sha256:
+            raise ConfigError(
+                [
+                    f"error: {run_dir} was trained from another pretrained trunk; "
+                    "delete it to train from this one"
                 ]
             )
         encoder.load_state_dict(state["encoder"])
@@ -581,10 +669,11 @@ def train_contrastive(
                 "history": history,
                 "best": best,
                 "config": settings,
+                "trunk": trunk_sha256,
             },
             last_path,
         )
-        _write_history(run_dir, settings, holdout, history, best)
+        _write_history(run_dir, settings, holdout, history, best, trunk_sha256)
         if after_checkpoint is not None:
             after_checkpoint()
         log(
@@ -797,9 +886,10 @@ def _write_history(
     holdout: ConceptHoldout,
     history: list[dict[str, Any]],
     best: dict[str, Any],
+    trunk_sha256: str | None,
 ) -> None:
     n_way = len(holdout.concepts)
-    report = {
+    report: dict[str, Any] = {
         "config": settings,
         "validation": {
             "n_way": n_way,
@@ -812,6 +902,8 @@ def _write_history(
         "best": best,
         "epochs": history,
     }
+    if trunk_sha256 is not None:
+        report["pretrained_trunk_sha256"] = trunk_sha256
     (run_dir / "history.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
     )

@@ -306,3 +306,23 @@ considered, and why. Newest entries go at the bottom.
   responses. Averaging the tokens has nothing extra to learn. Dropout 0.5 in
   every attention and feed-forward layer would cripple a small Transformer;
   0.1 is the setting it was designed with.
+
+## Masked patch pretraining on both participants' EEG
+
+- **Decision:** the Transformer's trunk is pretrained by hiding half of each
+  trial's ten 100 ms patches behind a learned mask token and reconstructing
+  their standardized EEG, with the error counted on the hidden patches only,
+  on the training EEG of both participants and without images. A
+  contrastive run starts from the trunk, with its own standardization and a
+  new head, and otherwise trains exactly like the Transformer from scratch.
+- **Alternatives:** predicting discrete codes from a learned tokenizer, as
+  LaBraM does (Jiang et al., 2024); contrastive pretraining between views of
+  a trial; pretraining on other EEG datasets; freezing the trunk during
+  contrastive training.
+- **Reason:** reconstructing the signal itself needs no tokenizer and no
+  other dataset, so the comparison with the Transformer from scratch changes
+  one thing, the starting weights. Pooling both participants is what lets
+  pretraining see EEG the contrastive run does not: a participant's own
+  training trials are the ones it is trained on anyway. The validation
+  concepts and the test partition never reach pretraining, and a run refuses
+  a trunk that saw any of its validation concepts.

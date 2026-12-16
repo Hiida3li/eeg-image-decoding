@@ -10,6 +10,7 @@ the repository root:
     modal run --detach -m eegdec.cloud --task train --subject 1
     modal run -m eegdec.cloud --task evaluate --subject 1
     modal run -m eegdec.cloud --task curve --subject 1
+    modal run -m eegdec.cloud --task pretrain --config configs/pretrain/masked.yaml
 
 The data come from OSF, found by file name through OSF's public API. Every
 file is checked against the manifest as it is written, so the Volume holds
@@ -428,6 +429,30 @@ def train_contrastive(subject: int, config: str) -> None:
 
 
 @app.function(
+    volumes={VOLUME_MOUNT: volume},
+    gpu="L4",
+    cpu=TRAIN_CPUS,
+    timeout=3600,
+    memory=16384,
+)
+def pretrain_trunk(config: str) -> None:
+    """Pretrain the Transformer's trunk on unlabeled EEG on the GPU.
+
+    The trunk is written once, at the end, so a preempted container starts
+    the pretraining again from the beginning.
+    """
+    import torch
+
+    from eegdec.cli import main
+
+    torch.set_num_threads(TRAIN_CPUS)
+    status = main(["train", "pretrain", "--config", config, "--device", "cuda"])
+    volume.commit()
+    if status != 0:
+        raise RuntimeError("pretraining failed")
+
+
+@app.function(
     volumes={VOLUME_MOUNT: volume}, cpu=EVALUATE_CPUS, timeout=600, memory=4096
 )
 def evaluate_contrastive(subject: int, config: str) -> None:
@@ -479,10 +504,11 @@ def repetition_curve(subject: int, config: str) -> None:
 def run(
     task: str = "all", subject: int = 1, config: str = "configs/contrastive/mlp.yaml"
 ) -> None:
-    """Run one task (fetch, pack, embed, check, train, evaluate, curve).
+    """Run one task (fetch, pack, embed, check, pretrain, train, evaluate, curve).
 
     Without --task, the first four run in order. train, evaluate and curve use
-    --subject and --config, a path inside the repository.
+    --subject and --config, a path inside the repository; pretrain uses
+    --config only, a pretraining config.
     """
     tasks = {
         "fetch": fetch_data,
@@ -490,6 +516,9 @@ def run(
         "embed": embed_images,
         "check": check_embeddings,
     }
+    if task == "pretrain":
+        pretrain_trunk.remote(config)
+        return
     if task == "train":
         train_contrastive.remote(subject, config)
         return
@@ -500,7 +529,7 @@ def run(
         repetition_curve.remote(subject, config)
         return
     if task != "all" and task not in tasks:
-        names = ", ".join([*tasks, "train", "evaluate", "curve"])
+        names = ", ".join([*tasks, "pretrain", "train", "evaluate", "curve"])
         raise SystemExit(f"error: --task must be all or one of {names}")
     for name, function in tasks.items():
         if task in ("all", name):

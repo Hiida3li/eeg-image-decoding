@@ -25,6 +25,7 @@ from eegdec.data.things_eeg2 import Partition, load_things_eeg2
 DEFAULT_MANIFEST = Path("datasets.lock.yaml")
 DEFAULT_DATA_CONFIG = Path("configs/data/things_eeg2.yaml")
 DEFAULT_CONTRASTIVE_CONFIG = Path("configs/contrastive/mlp.yaml")
+DEFAULT_PRETRAIN_CONFIG = Path("configs/pretrain/masked.yaml")
 
 Handler = Callable[[argparse.Namespace], int]
 
@@ -112,6 +113,30 @@ def _parser() -> argparse.ArgumentParser:
     )
     _add_contrastive_options(contrastive, "training")
     contrastive.set_defaults(handler=_train_contrastive)
+    pretrain = train_commands.add_parser(
+        "pretrain",
+        help="pretrain the Transformer's trunk by reconstructing hidden EEG patches",
+    )
+    pretrain.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_PRETRAIN_CONFIG,
+        help=f"pretraining config (default: {DEFAULT_PRETRAIN_CONFIG})",
+    )
+    pretrain.add_argument(
+        "--device",
+        choices=["auto", "mps", "cuda", "cpu"],
+        default="auto",
+        help="device for pretraining (default: auto)",
+    )
+    pretrain.add_argument(
+        "--data-config",
+        type=Path,
+        default=DEFAULT_DATA_CONFIG,
+        help=f"data config (default: {DEFAULT_DATA_CONFIG})",
+    )
+    _add_manifest_option(pretrain)
+    pretrain.set_defaults(handler=_train_pretrain)
 
     evaluate = commands.add_parser(
         "evaluate", help="score trained decoders on the test partition"
@@ -363,6 +388,11 @@ def _train_contrastive(args: argparse.Namespace) -> int:
     _report(f"loaded the training EEG of {subject} and its image embeddings", start)
     device = embeddings.pick_device(args.device)
     run_dir = _contrastive_run_dir(paths, args)
+    trunk_path = None
+    if config.pretrained is not None:
+        trunk_path = (
+            paths.runs_root / "pretrain" / config.pretrained / contrastive.TRUNK_FILE
+        )
     result = contrastive.train_contrastive(
         split,
         image_vectors,
@@ -371,6 +401,7 @@ def _train_contrastive(args: argparse.Namespace) -> int:
         device=device,
         log=_log,
         after_checkpoint=args.after_checkpoint,
+        trunk_path=trunk_path,
     )
     best = result.best
     n_way = len(result.validation_concepts)
@@ -380,6 +411,47 @@ def _train_contrastive(args: argparse.Namespace) -> int:
         f"{best['top5']:.1%} (chance {1 / n_way:.1%} and {5 / n_way:.1%})"
     )
     print(f"wrote the run to {run_dir}")
+    return 0
+
+
+def _train_pretrain(args: argparse.Namespace) -> int:
+    # Imported here so the other commands start without loading torch.
+    from eegdec import image_embeddings as embeddings
+    from eegdec import pretrain
+
+    paths = PathsConfig.from_env()
+    config = load_config(args.config, pretrain.PretrainConfig)
+    data_config = load_config(args.data_config, ThingsEEG2Config)
+    manifest = load_config(args.manifest, Manifest)
+    subjects = ", ".join(f"sub-{subject:02d}" for subject in config.subjects)
+    start = time.perf_counter()
+    splits = [
+        load_things_eeg2(
+            subject=subject,
+            partition="training",
+            config=data_config,
+            data_root=_data_root(paths),
+            manifest=manifest,
+        )
+        for subject in config.subjects
+    ]
+    _report(f"loaded the training EEG of {subjects}", start)
+    config_path: Path = args.config
+    run_dir = paths.runs_root / "pretrain" / config_path.stem
+    report = pretrain.pretrain_masked(
+        splits,
+        config,
+        run_dir=run_dir,
+        device=embeddings.pick_device(args.device),
+        log=_log,
+    )
+    last = report["epochs"][-1]
+    print(
+        f"{subjects}: {report['fit_trials']} trials, {report['hidden_patches']} of "
+        f"{report['patches']} patches hidden; check loss {last['check_loss']:.3f} "
+        f"against {report['zero_loss']:.3f} for predicting zero"
+    )
+    print(f"wrote the trunk to {run_dir}")
     return 0
 
 

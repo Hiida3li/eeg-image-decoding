@@ -6,9 +6,14 @@ vectors in CLIP's image space, so `eegdec.contrastive` trains, saves and
 scores them all the same way.
 """
 
+from collections.abc import Mapping
+
 import torch
 import torch.nn.functional as F  # noqa: N812 - the usual PyTorch alias
 from torch import Tensor, nn
+
+# The parts of a TransformerEncoder that each contrastive run sets itself.
+NOT_IN_TRUNK = frozenset({"mean", "scale", "head"})
 
 
 def tsconv_length(
@@ -103,7 +108,8 @@ class TransformerEncoder(nn.Module):
     unit length.
 
     `patches` and `encode` are exposed separately so that self-supervised
-    pretraining can hide some tokens between them.
+    pretraining can hide some tokens between them, and `trunk` and
+    `load_trunk` carry the pretrained weights over to a contrastive run.
     """
 
     mean: Tensor
@@ -170,3 +176,26 @@ class TransformerEncoder(nn.Module):
         """Unit vectors (trials x dim) for EEG trials (trials x channels x times)."""
         states = self.encode(self.embed(self.patches(eeg)))
         return F.normalize(self.head(states.mean(dim=1)), dim=-1)
+
+    def trunk(self) -> dict[str, Tensor]:
+        """The weights pretraining learns: all but the standardization and head.
+
+        A contrastive run computes its own standardization from its own
+        fitting trials, and its head maps into the image space, which
+        pretraining never sees.
+        """
+        return {
+            name: tensor
+            for name, tensor in self.state_dict().items()
+            if name.split(".")[0] not in NOT_IN_TRUNK
+        }
+
+    def load_trunk(self, weights: Mapping[str, Tensor]) -> None:
+        """Start from pretrained trunk weights; the standardization and head stay."""
+        expected = set(self.trunk())
+        if set(weights) != expected:
+            raise ValueError(
+                f"the trunk lacks {sorted(expected - set(weights))} and has "
+                f"{sorted(set(weights) - expected)} besides"
+            )
+        self.load_state_dict(weights, strict=False)

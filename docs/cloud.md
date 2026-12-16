@@ -104,6 +104,15 @@ modal run -m eegdec.cloud --task curve --subject 8
   repository, by default `configs/contrastive/mlp.yaml`). The run goes to
   `/runs/contrastive/<config name>/sub-NN`. The Volume is committed after
   every epoch, so a preempted run resumes after its last finished epoch.
+- **pretrain** runs `eegdec train pretrain --device cuda` on an L4 with a
+  pretraining config (`--config configs/pretrain/masked.yaml`). It reads the
+  training EEG of the config's participants, never an image, an image
+  embedding or the test partition, and writes `trunk.pt` and `pretrain.json`
+  to `/runs/pretrain/<config name>`, once, at the end, so a preempted
+  container starts it again from the beginning. A contrastive config with
+  `pretrained: <config name>`, such as
+  `configs/contrastive/transformer-pretrained.yaml`, then trains from that
+  trunk with **train**.
 - **evaluate** runs `eegdec evaluate contrastive` on 2 CPU cores. It scores
   a finished run's `best.pt` once on the test partition and writes
   `test.json` into the run folder.
