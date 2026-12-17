@@ -114,6 +114,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     _add_contrastive_options(contrastive, "training")
     contrastive.set_defaults(handler=_train_contrastive)
+    pooled = train_commands.add_parser(
+        "pooled",
+        help="one contrastive encoder trained on several participants' trials",
+    )
+    _add_subjects_option(pooled)
+    _add_run_options(pooled, "training")
+    pooled.set_defaults(handler=_train_pooled)
     pretrain = train_commands.add_parser(
         "pretrain",
         help="pretrain the Transformer's trunk by reconstructing hidden EEG patches",
@@ -155,6 +162,25 @@ def _parser() -> argparse.ArgumentParser:
     )
     _add_contrastive_options(curve, "scoring")
     curve.set_defaults(handler=_repetition_curve)
+    transfer = evaluate_commands.add_parser(
+        "transfer",
+        help="one participant's encoder scored on another participant's test EEG",
+    )
+    transfer.add_argument(
+        "--encoder-subject",
+        type=int,
+        required=True,
+        help="the participant whose trained encoder is scored",
+    )
+    _add_contrastive_options(transfer, "scoring")
+    transfer.set_defaults(handler=_evaluate_transfer)
+    pooled_scored = evaluate_commands.add_parser(
+        "pooled",
+        help="a pooled encoder scored on one participant's test EEG",
+    )
+    _add_subjects_option(pooled_scored)
+    _add_contrastive_options(pooled_scored, "scoring")
+    pooled_scored.set_defaults(handler=_evaluate_pooled)
 
     reconstruct = commands.add_parser(
         "reconstruct", help="generate images from decoded EEG with Stable unCLIP"
@@ -207,8 +233,22 @@ def _add_reconstruct_options(command: argparse.ArgumentParser) -> None:
     _add_manifest_option(command)
 
 
+def _add_subjects_option(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
+        "--subjects",
+        type=int,
+        nargs="+",
+        required=True,
+        help="the participants whose training trials are pooled",
+    )
+
+
 def _add_contrastive_options(command: argparse.ArgumentParser, purpose: str) -> None:
     command.add_argument("--subject", type=int, required=True)
+    _add_run_options(command, purpose)
+
+
+def _add_run_options(command: argparse.ArgumentParser, purpose: str) -> None:
     command.add_argument(
         "--config",
         type=Path,
@@ -502,6 +542,162 @@ def _train_pretrain(args: argparse.Namespace) -> int:
         f"against {report['zero_loss']:.3f} for predicting zero"
     )
     print(f"wrote the trunk to {run_dir}")
+    return 0
+
+
+def _training_split(
+    args: argparse.Namespace, paths: PathsConfig, subject: int
+) -> things_eeg2.EEGSplit:
+    """A participant's training EEG."""
+    start = time.perf_counter()
+    split = load_things_eeg2(
+        subject=subject,
+        partition="training",
+        config=load_config(args.data_config, ThingsEEG2Config),
+        data_root=_data_root(paths),
+        manifest=load_config(args.manifest, Manifest),
+    )
+    _report(f"loaded the training EEG of sub-{subject:02d}", start)
+    return split
+
+
+def _pooled_subjects(args: argparse.Namespace) -> list[int]:
+    subjects: list[int] = sorted(set(args.subjects))
+    if len(subjects) < 2:
+        raise ConfigError(["error: --subjects needs at least two participants"])
+    return subjects
+
+
+def _train_pooled(args: argparse.Namespace) -> int:
+    from eegdec import contrastive, transfer
+    from eegdec import image_embeddings as embeddings
+
+    paths = PathsConfig.from_env()
+    config = load_config(args.config, contrastive.ContrastiveConfig)
+    subjects = _pooled_subjects(args)
+    splits = [_training_split(args, paths, subject) for subject in subjects]
+    statistics = [
+        transfer.fit_statistics(
+            split, n_concepts=config.validation_concepts, seed=config.seed
+        )
+        for split in splits
+    ]
+    pooled = transfer.pool(splits, statistics)
+    image_vectors = embeddings.load_embeddings(
+        paths.cache_root, embeddings.CLIP_VIT_L_14, "training", pooled.image_ids
+    )
+    config_path: Path = args.config
+    name = transfer.pooled_name(subjects)
+    run_dir = paths.runs_root / "pooled" / config_path.stem / name
+    trunk_path = None
+    if config.pretrained is not None:
+        trunk_path = (
+            paths.runs_root / "pretrain" / config.pretrained / contrastive.TRUNK_FILE
+        )
+    result = contrastive.train_contrastive(
+        pooled,
+        image_vectors,
+        config,
+        run_dir=run_dir,
+        device=embeddings.pick_device(args.device),
+        log=_log,
+        after_checkpoint=args.after_checkpoint,
+        trunk_path=trunk_path,
+    )
+    best = result.best
+    n_way = len(result.validation_concepts)
+    print(
+        f"{name}: {pooled.eeg.shape[1]} repetitions per image, best epoch "
+        f"{best['epoch']} of {config.epochs}, {n_way}-way validation top-1 "
+        f"{best['top1']:.1%} and top-5 {best['top5']:.1%}"
+    )
+    print(f"wrote the run to {run_dir}")
+    return 0
+
+
+def _score_line(scores: dict[str, Any]) -> str:
+    return (
+        f"top-1 {scores['top1']:.1%}, top-5 {scores['top5']:.1%}, "
+        f"{scores['two_way']:.1%} of two-way comparisons"
+    )
+
+
+def _evaluate_transfer(args: argparse.Namespace) -> int:
+    from eegdec import contrastive, transfer
+    from eegdec import image_embeddings as embeddings
+
+    paths = PathsConfig.from_env()
+    config = load_config(args.config, contrastive.ContrastiveConfig)
+    source = transfer.subject_name(args.encoder_subject)
+    subject = transfer.subject_name(args.subject)
+    split, image_vectors = _test_partition(args, paths)
+    device = embeddings.pick_device(args.device)
+    config_path: Path = args.config
+    encoder, checkpoint = contrastive.load_best_encoder(
+        paths.runs_root / "contrastive" / config_path.stem / source,
+        config,
+        dim=image_vectors.shape[1],
+        device=device,
+    )
+    own = transfer.fit_statistics(
+        _training_split(args, paths, args.subject),
+        n_concepts=config.validation_concepts,
+        seed=config.seed,
+    )
+    scores = transfer.transfer_scores(encoder, split, image_vectors, own, device=device)
+    report = {
+        "config": config.model_dump(mode="json"),
+        "encoder": {"subject": source, "checkpoint": checkpoint},
+        "subject": subject,
+        "repetitions_averaged": split.eeg.shape[1],
+        **scores,
+        "image_ids": list(split.image_ids),
+    }
+    path = transfer.write_report(
+        paths.runs_root / "transfer" / config_path.stem / f"{source}_on_{subject}.json",
+        report,
+    )
+    print(f"{source} on {subject}, as trained: {_score_line(scores['as_trained'])}")
+    print(
+        f"{source} on {subject}, with {subject}'s input statistics: "
+        f"{_score_line(scores['own_statistics'])}"
+    )
+    print(f"wrote {path}")
+    return 0
+
+
+def _evaluate_pooled(args: argparse.Namespace) -> int:
+    from eegdec import contrastive, transfer
+    from eegdec import image_embeddings as embeddings
+
+    paths = PathsConfig.from_env()
+    config = load_config(args.config, contrastive.ContrastiveConfig)
+    name = transfer.pooled_name(_pooled_subjects(args))
+    subject = transfer.subject_name(args.subject)
+    split, image_vectors = _test_partition(args, paths)
+    device = embeddings.pick_device(args.device)
+    config_path: Path = args.config
+    run_dir = paths.runs_root / "pooled" / config_path.stem / name
+    encoder, checkpoint = contrastive.load_best_encoder(
+        run_dir, config, dim=image_vectors.shape[1], device=device
+    )
+    own = transfer.fit_statistics(
+        _training_split(args, paths, args.subject),
+        n_concepts=config.validation_concepts,
+        seed=config.seed,
+    )
+    scores = transfer.pooled_scores(encoder, split, image_vectors, own, device=device)
+    report = {
+        "config": config.model_dump(mode="json"),
+        "encoder": {"subjects": name, "checkpoint": checkpoint},
+        "subject": subject,
+        "repetitions_averaged": split.eeg.shape[1],
+        "test": scores,
+        "image_ids": list(split.image_ids),
+    }
+    path = transfer.write_report(run_dir / f"test_{subject}.json", report)
+    print(f"{name} on {subject}: {_score_line(scores)}")
+    print(f"wrote {path}")
     return 0
 
 

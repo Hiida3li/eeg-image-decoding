@@ -144,6 +144,16 @@ modal run -m eegdec.cloud --task curve --subject 8
   `grid.png` in the participant's folder, of test images beside both of their
   reconstructions. It shows THINGS images, so it is for looking at, not for
   publishing; see [`data.md`](data.md).
+- **transfer** runs `eegdec evaluate transfer --device cpu` on 2 CPU cores
+  for two participants (`--subject` and `--other`) and a contrastive config.
+  Each participant's finished encoder is scored on both participants' test
+  EEG, as it was trained and with the test participant's own input
+  statistics. The reports go to `/runs/transfer/<config name>`.
+- **pooled** runs `eegdec train pooled --device cuda` on an L4 for the same
+  two participants: one encoder trained on both participants' trials, into
+  `/runs/pooled/<config name>/sub-NN_sub-MM`, then scored on each
+  participant's test EEG. Training resumes after a preemption, as it does
+  for one participant.
 
 The first run also builds the container image, which takes several minutes
 because of the CUDA libraries; later runs reuse it.

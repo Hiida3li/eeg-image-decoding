@@ -12,6 +12,7 @@ the repository root:
     modal run -m eegdec.cloud --task curve --subject 1
     modal run -m eegdec.cloud --task pretrain --config configs/pretrain/masked.yaml
     modal run -m eegdec.cloud --task ceiling --config configs/reconstruct/unclip.yaml
+    modal run -m eegdec.cloud --task transfer --subject 1 --other 8
 
 The data come from OSF, found by file name through OSF's public API. Every
 file is checked against the manifest as it is written, so the Volume holds
@@ -274,7 +275,8 @@ TRAIN_CPUS = 2  # the EEG and the batches live on the GPU
 EVALUATE_CPUS = 2  # one pass of 200 queries needs no GPU
 # Tasks of the entrypoint that take --subject or --config.
 OTHER_TASKS = (
-    "pretrain", "train", "evaluate", "curve", "reconstruct", "ceiling", "grid"
+    "pretrain", "train", "evaluate", "curve", "reconstruct", "ceiling", "grid",
+    "transfer", "pooled",
 )  # fmt: skip
 # The cache and the runs sit beside the data root, not inside it, so the
 # manifest check of the data root never sees them.
@@ -563,16 +565,86 @@ def reconstruction_grid(subject: int, config: str) -> None:
         raise RuntimeError("the grid failed")
 
 
+@app.function(
+    volumes={VOLUME_MOUNT: volume}, cpu=EVALUATE_CPUS, timeout=1800, memory=8192
+)
+def transfer_between(first: int, second: int, config: str) -> None:
+    """Score each participant's encoder on both participants' test EEG.
+
+    The two scores of an encoder on its own participant repeat its recorded
+    test accuracy; they are there so every comparison is between rankings of
+    the same test images.
+    """
+    from eegdec.cli import main
+
+    for encoder_subject in (first, second):
+        for subject in (first, second):
+            status = main(
+                [
+                    "evaluate",
+                    "transfer",
+                    "--encoder-subject",
+                    str(encoder_subject),
+                    "--subject",
+                    str(subject),
+                    "--config",
+                    config,
+                    "--device",
+                    "cpu",
+                ]
+            )
+            if status != 0:
+                raise RuntimeError("scoring the transfer failed")
+    volume.commit()
+
+
+@app.function(
+    volumes={VOLUME_MOUNT: volume},
+    gpu="L4",
+    cpu=TRAIN_CPUS,
+    timeout=2 * 3600,
+    memory=16384,
+)
+def train_pooled(first: int, second: int, config: str) -> None:
+    """Train one encoder on two participants' trials and score it on each.
+
+    As for one participant, the Volume is committed after every epoch's
+    checkpoint, so a preempted container resumes.
+    """
+    import torch
+
+    from eegdec.cli import main
+
+    torch.set_num_threads(TRAIN_CPUS)
+    subjects = ["--subjects", str(first), str(second)]
+    options = ["--config", config, "--device", "cuda"]
+    status = main(
+        ["train", "pooled", *subjects, *options], after_checkpoint=volume.commit
+    )
+    volume.commit()
+    if status != 0:
+        raise RuntimeError("pooled training failed")
+    for subject in (first, second):
+        scored = ["evaluate", "pooled", *subjects, "--subject", str(subject)]
+        if main([*scored, *options]) != 0:
+            raise RuntimeError("scoring the pooled encoder failed")
+    volume.commit()
+
+
 @app.local_entrypoint()
 def run(
-    task: str = "all", subject: int = 1, config: str = "configs/contrastive/mlp.yaml"
+    task: str = "all",
+    subject: int = 1,
+    config: str = "configs/contrastive/mlp.yaml",
+    other: int = 0,
 ) -> None:
     """Run one task; without --task, fetch, pack, embed and check run in order.
 
     train, evaluate and curve use --subject and --config, a contrastive config
     inside the repository; pretrain uses --config only, a pretraining config.
     reconstruct and grid use --subject and --config, a reconstruction config;
-    ceiling uses --config only.
+    ceiling uses --config only. transfer and pooled use --subject, --other (a
+    second participant) and --config, a contrastive config.
     """
     tasks = {
         "fetch": fetch_data,
@@ -598,6 +670,14 @@ def run(
         return
     if task == "grid":
         reconstruction_grid.remote(subject, config)
+        return
+    if task in ("transfer", "pooled"):
+        if other in (0, subject):
+            raise SystemExit(
+                f"error: --task {task} needs --other, a second participant"
+            )
+        both = transfer_between if task == "transfer" else train_pooled
+        both.remote(subject, other, config)
         return
     if task != "all" and task not in tasks:
         names = ", ".join([*tasks, *OTHER_TASKS])
