@@ -1,0 +1,27 @@
+# Images reconstructed from decoded EEG (eegdec.reconstruct) with Stable
+# unCLIP, a diffusion model conditioned on CLIP ViT-L/14 image embeddings.
+seed: 0
+# The encoder with the best validation top-1 for both participants; the test
+# scores did not choose it.
+encoder: mlp
+# Stability AI's own repository for this model is gone from Hugging Face; this
+# is a community mirror of it. A run stops unless its image encoder agrees
+# with the cached embeddings.
+repo: sd2-community/stable-diffusion-2-1-unclip-small
+# The commit of the weights, so they cannot change under the same name.
+revision: "c4fa2c555799f276765c4b293c8ff5672d388948"
+half_precision: true
+# The pipeline's defaults: 20 denoising iterations, guidance 10, no noise
+# added to the conditioning vector, at the model's own 768 pixels.
+num_inference_steps: 20
+guidance_scale: 10.0
+noise_level: 0
+size: 768
+batch_size: 4
+# Shift and rescale decoded vectors to the statistics of image embeddings,
+# measured on the validation concepts.
+align: true
+# Training images that measure the length of the generator's embeddings.
+scale_images: 1024
+# Test images in the grid, chosen by hash.
+grid_images: 12

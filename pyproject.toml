@@ -36,6 +36,16 @@ dev = [
     "ruff==0.17.4",
     "types-pyyaml==6.0.12.20261103",
 ]
+# Image reconstruction (eegdec.reconstruct) runs on Modal only, in its own
+# container, so the local environment and the training container stay as they
+# are. Its lock shares every pin with requirements/dev.lock:
+#   uv pip compile pyproject.toml --extra reconstruct --universal \
+#     -c requirements/dev.lock -o requirements/reconstruct.lock \
+#     --exclude-newer 2026-12-16T00:00:00Z
+reconstruct = [
+    "diffusers==0.43.0",
+    "transformers==5.27.1",
+]
 
 [tool.hatch.build.targets.wheel]
 # foundations holds the from-scratch NumPy baselines, kept apart from the
@@ -78,6 +88,11 @@ mypy_path = "src"
 # MNE, OpenCLIP and torchvision ship no type information.
 [[tool.mypy.overrides]]
 module = ["mne", "mne.*", "open_clip", "open_clip.*", "torchvision", "torchvision.*"]
+ignore_missing_imports = true
+
+# diffusers is installed in the reconstruction container only.
+[[tool.mypy.overrides]]
+module = ["diffusers", "diffusers.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
