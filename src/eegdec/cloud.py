@@ -11,6 +11,7 @@ the repository root:
     modal run -m eegdec.cloud --task evaluate --subject 1
     modal run -m eegdec.cloud --task curve --subject 1
     modal run -m eegdec.cloud --task pretrain --config configs/pretrain/masked.yaml
+    modal run -m eegdec.cloud --task ceiling --config configs/reconstruct/unclip.yaml
 
 The data come from OSF, found by file name through OSF's public API. Every
 file is checked against the manifest as it is written, so the Volume holds
@@ -271,6 +272,10 @@ PACK_CPUS = 8  # cores for decoding images; Modal's default request is 0.125
 EMBED_CPUS = 2  # the GPU container only loads arrays and builds the model
 TRAIN_CPUS = 2  # the EEG and the batches live on the GPU
 EVALUATE_CPUS = 2  # one pass of 200 queries needs no GPU
+# Tasks of the entrypoint that take --subject or --config.
+OTHER_TASKS = (
+    "pretrain", "train", "evaluate", "curve", "reconstruct", "ceiling", "grid"
+)  # fmt: skip
 # The cache and the runs sit beside the data root, not inside it, so the
 # manifest check of the data root never sees them.
 ENVIRONMENT = {
@@ -279,23 +284,34 @@ ENVIRONMENT = {
     "EEGDEC_RUNS_ROOT": f"{VOLUME_MOUNT}/runs",
 }
 
-image = (
-    modal.Image.debian_slim(python_version=PYTHON)
-    # The same pinned lock as on the local machine; on Linux it adds the CUDA
-    # libraries that torch needs.
-    .uv_pip_install(requirements=["requirements/dev.lock"], uv_version=UV)
-    .add_local_file("pyproject.toml", f"{PROJECT}/pyproject.toml", copy=True)
-    .add_local_file("README.md", f"{PROJECT}/README.md", copy=True)
-    .add_local_dir("src", f"{PROJECT}/src", copy=True, ignore=["**/__pycache__"])
-    .add_local_dir(
-        "foundations", f"{PROJECT}/foundations", copy=True, ignore=["**/__pycache__"]
+
+def container_image(lock: str) -> modal.Image:
+    """A container with the packages of a pinned lock and this project."""
+    return (
+        modal.Image.debian_slim(python_version=PYTHON)
+        .uv_pip_install(requirements=[lock], uv_version=UV)
+        .add_local_file("pyproject.toml", f"{PROJECT}/pyproject.toml", copy=True)
+        .add_local_file("README.md", f"{PROJECT}/README.md", copy=True)
+        .add_local_dir("src", f"{PROJECT}/src", copy=True, ignore=["**/__pycache__"])
+        .add_local_dir(
+            "foundations",
+            f"{PROJECT}/foundations",
+            copy=True,
+            ignore=["**/__pycache__"],
+        )
+        .uv_pip_install(PROJECT, extra_options="--no-deps", uv_version=UV)
+        .env(ENVIRONMENT)
+        .workdir(PROJECT)
+        .add_local_dir("configs", f"{PROJECT}/configs")
+        .add_local_file("datasets.lock.yaml", f"{PROJECT}/datasets.lock.yaml")
     )
-    .uv_pip_install(PROJECT, extra_options="--no-deps", uv_version=UV)
-    .env(ENVIRONMENT)
-    .workdir(PROJECT)
-    .add_local_dir("configs", f"{PROJECT}/configs")
-    .add_local_file("datasets.lock.yaml", f"{PROJECT}/datasets.lock.yaml")
-)
+
+
+# The same pinned lock as on the local machine; on Linux it adds the CUDA
+# libraries that torch needs.
+image = container_image("requirements/dev.lock")
+# The same pins plus diffusers, for generating images only.
+reconstruct_image = container_image("requirements/reconstruct.lock")
 volume = modal.Volume.from_name("eeg-image-decoding", create_if_missing=True)
 app = modal.App("eeg-image-decoding", image=image)
 
@@ -500,15 +516,63 @@ def repetition_curve(subject: int, config: str) -> None:
         raise RuntimeError("the repetition curve failed")
 
 
+@app.function(
+    image=reconstruct_image,
+    volumes={VOLUME_MOUNT: volume},
+    gpu="L4",
+    cpu=TRAIN_CPUS,
+    timeout=3 * 3600,
+    memory=16384,
+)
+def reconstruct_images(source: str, subject: int, config: str) -> None:
+    """Generate and score images from decoded EEG, or from the true embeddings.
+
+    `source` is "decoded" for one participant or "ceiling". The Volume is
+    committed after every batch of images, and images already there are kept,
+    so a preempted container continues instead of starting again.
+    """
+    import torch
+
+    from eegdec.cli import main
+
+    torch.set_num_threads(TRAIN_CPUS)
+    command = ["reconstruct", "ceiling"]
+    if source == "decoded":
+        command = ["reconstruct", "decoded", "--subject", str(subject)]
+    status = main(
+        [*command, "--config", config, "--device", "cuda"],
+        after_checkpoint=volume.commit,
+    )
+    volume.commit()
+    if status != 0:
+        raise RuntimeError("reconstruction failed")
+
+
+@app.function(
+    volumes={VOLUME_MOUNT: volume}, cpu=EVALUATE_CPUS, timeout=600, memory=4096
+)
+def reconstruction_grid(subject: int, config: str) -> None:
+    """One image of seen test images beside both of their reconstructions."""
+    from eegdec.cli import main
+
+    status = main(
+        ["reconstruct", "grid", "--subject", str(subject), "--config", config]
+    )
+    volume.commit()
+    if status != 0:
+        raise RuntimeError("the grid failed")
+
+
 @app.local_entrypoint()
 def run(
     task: str = "all", subject: int = 1, config: str = "configs/contrastive/mlp.yaml"
 ) -> None:
-    """Run one task (fetch, pack, embed, check, pretrain, train, evaluate, curve).
+    """Run one task; without --task, fetch, pack, embed and check run in order.
 
-    Without --task, the first four run in order. train, evaluate and curve use
-    --subject and --config, a path inside the repository; pretrain uses
-    --config only, a pretraining config.
+    train, evaluate and curve use --subject and --config, a contrastive config
+    inside the repository; pretrain uses --config only, a pretraining config.
+    reconstruct and grid use --subject and --config, a reconstruction config;
+    ceiling uses --config only.
     """
     tasks = {
         "fetch": fetch_data,
@@ -528,8 +592,15 @@ def run(
     if task == "curve":
         repetition_curve.remote(subject, config)
         return
+    if task in ("reconstruct", "ceiling"):
+        source = "decoded" if task == "reconstruct" else "ceiling"
+        reconstruct_images.remote(source, subject, config)
+        return
+    if task == "grid":
+        reconstruction_grid.remote(subject, config)
+        return
     if task != "all" and task not in tasks:
-        names = ", ".join([*tasks, "pretrain", "train", "evaluate", "curve"])
+        names = ", ".join([*tasks, *OTHER_TASKS])
         raise SystemExit(f"error: --task must be all or one of {names}")
     for name, function in tasks.items():
         if task in ("all", name):

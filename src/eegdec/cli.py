@@ -26,6 +26,7 @@ DEFAULT_MANIFEST = Path("datasets.lock.yaml")
 DEFAULT_DATA_CONFIG = Path("configs/data/things_eeg2.yaml")
 DEFAULT_CONTRASTIVE_CONFIG = Path("configs/contrastive/mlp.yaml")
 DEFAULT_PRETRAIN_CONFIG = Path("configs/pretrain/masked.yaml")
+DEFAULT_RECONSTRUCT_CONFIG = Path("configs/reconstruct/unclip.yaml")
 
 Handler = Callable[[argparse.Namespace], int]
 
@@ -154,7 +155,56 @@ def _parser() -> argparse.ArgumentParser:
     )
     _add_contrastive_options(curve, "scoring")
     curve.set_defaults(handler=_repetition_curve)
+
+    reconstruct = commands.add_parser(
+        "reconstruct", help="generate images from decoded EEG with Stable unCLIP"
+    )
+    reconstruct_commands = reconstruct.add_subparsers(required=True, metavar="what")
+    decoded = reconstruct_commands.add_parser(
+        "decoded", help="images from one participant's decoded test EEG"
+    )
+    decoded.add_argument("--subject", type=int, required=True)
+    _add_reconstruct_options(decoded)
+    decoded.set_defaults(handler=_reconstruct_decoded)
+    ceiling = reconstruct_commands.add_parser(
+        "ceiling", help="images from the true embeddings of the test images"
+    )
+    _add_reconstruct_options(ceiling)
+    ceiling.set_defaults(handler=_reconstruct_ceiling)
+    grid = reconstruct_commands.add_parser(
+        "grid", help="seen images beside both reconstructions, for one participant"
+    )
+    grid.add_argument("--subject", type=int, required=True)
+    grid.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_RECONSTRUCT_CONFIG,
+        help=f"reconstruction config (default: {DEFAULT_RECONSTRUCT_CONFIG})",
+    )
+    grid.set_defaults(handler=_reconstruct_grid)
     return parser
+
+
+def _add_reconstruct_options(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_RECONSTRUCT_CONFIG,
+        help=f"reconstruction config (default: {DEFAULT_RECONSTRUCT_CONFIG})",
+    )
+    command.add_argument(
+        "--device",
+        choices=["auto", "mps", "cuda", "cpu"],
+        default="auto",
+        help="device for decoding and generating (default: auto)",
+    )
+    command.add_argument(
+        "--data-config",
+        type=Path,
+        default=DEFAULT_DATA_CONFIG,
+        help=f"data config (default: {DEFAULT_DATA_CONFIG})",
+    )
+    _add_manifest_option(command)
 
 
 def _add_contrastive_options(command: argparse.ArgumentParser, purpose: str) -> None:
@@ -515,6 +565,212 @@ def _repetition_curve(args: argparse.Namespace) -> int:
             f"| {point['top5']:.1%} |"
         )
     print(f"wrote {run_dir / contrastive.CURVE_REPORT}")
+    return 0
+
+
+def _reconstruct_decoded(args: argparse.Namespace) -> int:
+    from eegdec import contrastive, reconstruct
+    from eegdec import image_embeddings as embeddings
+
+    paths = PathsConfig.from_env()
+    config = load_config(args.config, reconstruct.ReconstructConfig)
+    config_path: Path = args.config
+    encoder_config = load_config(
+        config_path.parent.parent / "contrastive" / f"{config.encoder}.yaml",
+        contrastive.ContrastiveConfig,
+    )
+    subject = f"sub-{args.subject:02d}"
+    split, image_vectors = _test_partition(args, paths)
+    device = embeddings.pick_device(args.device)
+    encoder, checkpoint = contrastive.load_best_encoder(
+        paths.runs_root / "contrastive" / config.encoder / subject,
+        encoder_config,
+        dim=image_vectors.shape[1],
+        device=device,
+    )
+    decoded = reconstruct.decode(encoder, split.eeg, device=device)
+    report: dict[str, Any] = {
+        "source": "decoded",
+        "subject": subject,
+        "encoder": {"config": config.encoder, "checkpoint": checkpoint},
+        "decoded": reconstruct.identification(decoded, image_vectors),
+        "cosine": {
+            "between_images": reconstruct.between_images_cosine(image_vectors),
+            "decoded_to_own_image": reconstruct.own_image_cosine(
+                decoded, image_vectors
+            ),
+        },
+    }
+    conditioning = decoded
+    if config.align:
+        start = time.perf_counter()
+        training = load_things_eeg2(
+            subject=args.subject,
+            partition="training",
+            config=load_config(args.data_config, ThingsEEG2Config),
+            data_root=_data_root(paths),
+            manifest=load_config(args.manifest, Manifest),
+        )
+        alignment = reconstruct.fit_validation_alignment(
+            encoder,
+            training,
+            embeddings.load_embeddings(
+                paths.cache_root,
+                embeddings.CLIP_VIT_L_14,
+                "training",
+                training.image_ids,
+            ),
+            n_concepts=encoder_config.validation_concepts,
+            seed=encoder_config.seed,
+            device=device,
+        )
+        conditioning = reconstruct.align(decoded, alignment)
+        _report(f"aligned on the validation concepts of {subject}", start)
+        report["aligned"] = reconstruct.identification(conditioning, image_vectors)
+        report["cosine"]["aligned_to_own_image"] = reconstruct.own_image_cosine(
+            conditioning, image_vectors
+        )
+    vectors = report["decoded"]
+    print(
+        f"{subject}: decoded vectors win {vectors['two_way']:.1%} of two-way "
+        f"comparisons (chance 50.0%), top-1 {vectors['top1']:.1%}, top-5 "
+        f"{vectors['top5']:.1%}"
+    )
+    return _reconstruct(
+        args, paths, config, conditioning, image_vectors, split.image_ids, report
+    )
+
+
+def _reconstruct_ceiling(args: argparse.Namespace) -> int:
+    from eegdec import image_embeddings as embeddings
+    from eegdec import reconstruct
+
+    paths = PathsConfig.from_env()
+    config = load_config(args.config, reconstruct.ReconstructConfig)
+    teacher = embeddings.CLIP_VIT_L_14
+    image_ids, _ = embeddings.load_pixels(paths.cache_root, teacher, "test")
+    image_vectors = embeddings.load_embeddings(
+        paths.cache_root, teacher, "test", image_ids
+    )
+    report = {"source": "ceiling"}
+    return _reconstruct(
+        args, paths, config, image_vectors, image_vectors, image_ids, report
+    )
+
+
+def _reconstruct(
+    args: argparse.Namespace,
+    paths: PathsConfig,
+    config: Any,
+    conditioning: Any,
+    image_vectors: Any,
+    image_ids: Sequence[str],
+    report: dict[str, Any],
+) -> int:
+    """Generate from `conditioning`, score the images and write the report."""
+    import torch
+
+    from eegdec import image_embeddings as embeddings
+    from eegdec import reconstruct
+    from eegdec.data.splits import select
+
+    device = embeddings.pick_device(args.device)
+    teacher = embeddings.CLIP_VIT_L_14
+    preprocessing = embeddings.teacher_preprocessing(teacher)
+    weights_dir = paths.cache_root / "huggingface"
+    config_path: Path = args.config
+    root = paths.runs_root / "reconstruct" / config_path.stem
+    name = report.get("subject", "ceiling")
+    start = time.perf_counter()
+    unclip = reconstruct.load_unclip(config, weights_dir, device)
+    _report(f"generator on {device.type}", start)
+
+    def measure() -> dict[str, float]:
+        start = time.perf_counter()
+        ids, pixels = embeddings.load_pixels(paths.cache_root, teacher, "training")
+        chosen = set(select(ids, config.scale_images, seed=config.seed))
+        rows = [row for row, image_id in enumerate(ids) if image_id in chosen]
+        ready = embeddings.normalize_pixels(
+            torch.from_numpy(pixels[rows]).to(device), preprocessing
+        )
+        cached = embeddings.load_embeddings(
+            paths.cache_root, teacher, "training", [ids[row] for row in rows]
+        )
+        scale = reconstruct.measure_scale(unclip.embed, ready, cached)
+        _report(f"measured the generator's scale on {len(rows)} images", start)
+        return scale
+
+    key = {
+        "repo": config.repo,
+        "revision": config.revision,
+        "half_precision": config.half_precision,
+        "scale_images": config.scale_images,
+        "seed": config.seed,
+    }
+    scale = reconstruct.cached_scale(root / reconstruct.SCALE, key, measure)
+    encode = embeddings.build_encoder(
+        teacher, embeddings.fetch_weights(teacher, weights_dir), device
+    )
+
+    def embed_files(files: Sequence[Path]) -> Any:
+        pixels = embeddings.pack_images(
+            [file.read_bytes() for file in files], preprocessing.resize_crop, workers=2
+        )
+        return embeddings.embed_pixels(
+            pixels, encode=encode, preprocessing=preprocessing, device=device
+        )
+
+    result = reconstruct.reconstruct(
+        conditioning,
+        image_vectors,
+        image_ids,
+        config,
+        directory=root / name,
+        generate=unclip.generate,
+        embed_files=embed_files,
+        norm=scale["norm"],
+        log=_log,
+        after_batch=args.after_checkpoint,
+    )
+    report = {
+        "config": config.model_dump(mode="json"),
+        **report,
+        "scale": scale,
+        "versions": unclip.versions,
+        **result,
+        "image_ids": list(image_ids),
+    }
+    path = reconstruct.write_report(root / name, report)
+    scores = result["reconstructed"]
+    print(
+        f"{name}: {len(image_ids)} reconstructions win {scores['two_way']:.1%} of "
+        f"two-way comparisons (chance 50.0%), top-1 {scores['top1']:.1%}, top-5 "
+        f"{scores['top5']:.1%}"
+    )
+    print(f"wrote {path}")
+    return 0
+
+
+def _reconstruct_grid(args: argparse.Namespace) -> int:
+    from eegdec import image_embeddings as embeddings
+    from eegdec import reconstruct
+
+    paths = PathsConfig.from_env()
+    config = load_config(args.config, reconstruct.ReconstructConfig)
+    config_path: Path = args.config
+    root = paths.runs_root / "reconstruct" / config_path.stem
+    seen_ids, seen = embeddings.load_pixels(
+        paths.cache_root, embeddings.CLIP_VIT_L_14, "test"
+    )
+    path = reconstruct.make_grid(
+        root / f"sub-{args.subject:02d}",
+        root / "ceiling",
+        seen_ids,
+        seen,
+        n_images=config.grid_images,
+        seed=config.seed,
+    )
+    print(f"wrote {path}; it shows THINGS images, so it must not be published")
     return 0
 
 

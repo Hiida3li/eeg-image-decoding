@@ -11,13 +11,18 @@ commands that start the work.
 |---|---|
 | Local machine | git, ruff, mypy, the unit tests, `modal run` |
 | Modal, CPU | downloading THINGS-EEG2 from OSF, checking it against `datasets.lock.yaml`; packing the images for the image encoder; scoring trained encoders on the test partition |
-| Modal, L4 GPU | CLIP ViT-L/14 image embeddings of the packed images; training the contrastive encoders |
+| Modal, L4 GPU | CLIP ViT-L/14 image embeddings of the packed images; training the contrastive encoders; generating images from decoded EEG |
 
 The app is defined in [`src/eegdec/cloud.py`](../src/eegdec/cloud.py). Its
 container installs the same pinned `requirements/dev.lock` and Python 3.12.16
 as the local environment, then this project itself. On Linux the lock adds the
 NVIDIA CUDA libraries that torch needs; Modal's GPU machines provide a CUDA 13
 driver for them.
+
+Generating images runs in a second container, built from
+`requirements/reconstruct.lock`: the same pins plus diffusers and
+transformers. Nothing else uses it, so the local environment and the training
+container stay as they are.
 
 ## The Volume
 
@@ -122,6 +127,23 @@ modal run -m eegdec.cloud --task curve --subject 8
   image's rank, into the run folder.
 - **check** prints each embedding table's shape and norms, and how many
   training images have a nearest neighbor of their own concept.
+- **ceiling** runs `eegdec reconstruct ceiling --device cuda` on an L4 with
+  a reconstruction config (`--config configs/reconstruct/unclip.yaml`). It
+  fetches Stable unCLIP once into `/cache` at the config's pinned commit,
+  about 6.5 GB, checks on training images that the generator's image encoder
+  agrees with the cached embeddings, and generates one image from the true
+  embedding of each test image into `/runs/reconstruct/<config name>/ceiling`.
+  The Volume is committed after every batch and finished images are kept, so
+  a preempted or stopped run continues where it was. It ends by scoring the
+  images and writing `reconstruction.json`.
+- **reconstruct** runs `eegdec reconstruct decoded --device cuda` the same
+  way for one participant (`--subject`), from the test EEG decoded by the
+  finished run of the config's encoder, into
+  `/runs/reconstruct/<config name>/sub-NN`.
+- **grid** runs `eegdec reconstruct grid` on 2 CPU cores: one image,
+  `grid.png` in the participant's folder, of test images beside both of their
+  reconstructions. It shows THINGS images, so it is for looking at, not for
+  publishing; see [`data.md`](data.md).
 
 The first run also builds the container image, which takes several minutes
 because of the CUDA libraries; later runs reuse it.
