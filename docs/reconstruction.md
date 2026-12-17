@@ -93,8 +93,7 @@ Mean cosine to the true embedding of the image seen:
 
 From the true embeddings, the generator's images identify their own image
 in 99.9% of two-way comparisons and are the best match among all 200
-for 93.5%: the generator and the scoring keep what an embedding says, so
-what is lost below is lost between the EEG and the embedding.
+for 93.5%: the generator and the scoring keep what a true embedding says.
 
 From EEG, the reconstructions identify the image seen in
 66.9% (sub-01) and 72.8% (sub-08) of two-way comparisons, against 50% by chance,
@@ -102,6 +101,22 @@ and are the best match among all 200 for 5 (sub-01) and 10 (sub-08) images.
 Generating and embedding again costs 16.3 (sub-01) and 12.3 (sub-08) points of
 two-way identification against the vectors the generator was given; the
 same path costs true embeddings 0.1 points.
+
+The fifth expectation was wrong: alignment does not keep what the vectors
+identify. It raises the mean cosine to the image seen from about 0.14 to
+0.61, but two different test images already have a mean cosine of 0.545, so
+most of that gain is what all image embeddings share. Two-way identification
+falls from 92.6% to 83.2% (sub-01) and from 95.2% to 85.1% (sub-08), and
+top-5 from 45.0% to 31.0% and from 56.0% to 38.5%. A likely reason, not
+tested here: the encoder was trained so that its own output ranks the right
+image first, and shifting and rescaling each dimension changes that ranking.
+
+From decoded vector to reconstructed image, two-way identification falls
+from 92.6% to 66.9% (sub-01) and from 95.2% to 72.8% (sub-08): more than the
+7 and 5 points the decoded vectors themselves are below perfect. The
+reconstructions' scores therefore measure the whole path, alignment and
+generator included, not the EEG alone. Whether reconstructions from
+unaligned vectors would identify better was not run.
 
 ## Limits
 
@@ -115,7 +130,7 @@ same path costs true embeddings 0.1 points.
 - Li et al. (2024) reconstruct from the same dataset with more machinery: a
   diffusion prior from EEG embeddings to image embeddings and a blurry image
   decoded from EEG for layout. Here the decoded vector conditions the
-  generator directly, so the ceiling isolates what the EEG loses.
+  generator directly, after an alignment that itself loses information.
 
 ## Looking at the images
 
