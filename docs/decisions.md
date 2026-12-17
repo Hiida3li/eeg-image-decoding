@@ -72,10 +72,13 @@ considered, and why. Newest entries go at the bottom.
 
 ## License
 
-- **Decision:** no license while the repository is private. The MIT license is
-  added as the last change before the repository is made public.
-- **Alternatives:** add the license now.
-- **Reason:** the license matters only once others can see the code.
+- **Decision:** the MIT license, added in December 2026 when the repository
+  became public. Until then the repository was private and had none.
+- **Alternatives:** Apache 2.0, which adds a patent grant; no license, which
+  leaves the code visible but not reusable.
+- **Reason:** MIT is short and permits reuse with attribution. It covers the
+  code only: the data, the THINGS images and the pretrained models keep their
+  own terms.
 
 ## NICE reproduction target
 
