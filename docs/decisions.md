@@ -350,3 +350,21 @@ considered, and why. Newest entries go at the bottom.
   partition out of every choice. The encoders were trained to identify
   images, not to reproduce them, so the score asks about the image's
   identity, not its pixels.
+
+## Across participants with the two this project holds
+
+- **Decision:** an encoder trained on one participant is scored on the
+  other's test EEG, as trained and with the other participant's own input
+  statistics. One encoder is also trained on both: a participant's trials
+  join the other's as further repetitions of the same images, after each
+  participant's EEG is standardized by its own statistics. The configs are
+  the ones already trained per participant, with no new setting.
+- **Alternatives:** downloading the other eight participants for a
+  leave-one-out protocol; a participant-specific input layer in the pooled
+  encoder; fine-tuning a transferred encoder on a few trials of the new
+  participant.
+- **Reason:** transfer needs no training, and pooling as repetitions keeps
+  the rule that an image never appears twice in a batch. Nothing is tuned for
+  these runs, so the comparison with the encoders already reported is like
+  for like. Two participants are enough to see whether an encoder is specific
+  to its participant, not to say how well one would do on a new person.
