@@ -74,6 +74,34 @@ One encoder trained on both participants reaches a top-1 of
 
 Against the expectations: on the other participant, more than a third of the top-1 was kept by the encoders TSConv sub-01 (5.0% of 14.5%); the other participant's input statistics moved two-way identification by more than 3 points for the encoders MLP sub-01 (+9.0), MLP sub-08 (+9.7).
 
+Read with the tables, three things stand out.
+
+Transfer is weak but not empty. Top-1 falls from 13.0% to 26.0% on an
+encoder's own participant to 1.5% to 5.0% on the other, yet every two-way
+score is well above 50%: an encoder trained on one participant still carries
+something of what the other saw. The first expectation failed by one image.
+TSConv trained on sub-01 gets 10 of sub-08's 200 test images right, and a
+third of the 29 it gets right on sub-01 is fewer than 10.
+
+The input statistics matter for the MLP and not for TSConv. With the other
+participant's own statistics the MLP's two-way identification rises by 9.0
+and 9.7 points, to 75.8% and 73.8%, and the intervals before and after do not
+overlap. TSConv stays at about 75% either way, which is where the MLP
+arrives. The third expectation assumed that the two participants' statistics
+were alike; for the MLP they are not. A possible reason, not tested here: the
+MLP reads every channel and time point as an input of its own, so a
+participant's offset and scale at each point reach it directly, while TSConv
+filters over time and channels first.
+
+Pooling costs the participant who is decoded better. For sub-01 no test
+separates the pooled encoder from the separate one. For sub-08 the pooled
+encoder is worse in three of four tests, and TSConv's top-1 halves, from
+26.0% to 13.5%. The pooled encoders end at 12.0% to 16.5% for both
+participants, about the level of sub-01's own encoders. One encoder with no
+part that knows the participant does not keep what sub-08's own encoder uses
+beyond that level. The pooled runs also choose their epoch on validation
+trials averaged over both participants, which matches neither test.
+
 ## Limits
 
 - Two participants give two directions of transfer, not a population. The
